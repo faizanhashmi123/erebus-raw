@@ -245,6 +245,77 @@ class AboutErebusActivity : AppCompatActivity() {
             body.addView(card, lp)
         }
 
+        // Log & DaVinci Resolve CST Color Space + Gamma Pairing Guide
+        val cstCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_erebus_panel)
+            setPadding((14f * d).toInt(), (14f * d).toInt(), (14f * d).toInt(), (14f * d).toInt())
+        }
+        val cstTitle = TextView(this).apply {
+            text = "LOG PROFILES · COLOR SPACE + GAMMA (RESOLVE CST)"
+            setTextColor(amber)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            letterSpacing = 0.08f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            TextFitHelper.enforceNoMidWordCut(this)
+            setPadding(0, 0, 0, (6f * d).toInt())
+        }
+        val cstIntro = TextView(this).apply {
+            text = "Each Log Look in Erebus applies both the matching Gamut (Color Space) and Log Gamma curve together. In DaVinci Resolve CST, set Input Color Space + Input Gamma to:"
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setLineSpacing(3f * d, 1f)
+            TextFitHelper.enforceNoMidWordCut(this)
+            setPadding(0, 0, 0, (10f * d).toInt())
+        }
+        cstCard.addView(cstTitle)
+        cstCard.addView(cstIntro)
+
+        val cstPairs = listOf(
+            "LogC3" to "ARRI Wide Gamut 3 + ARRI LogC3",
+            "S-Log3" to "Sony S-Gamut3.Cine + Sony S-Log3",
+            "V-Log" to "Panasonic V-Gamut + Panasonic V-Log",
+            "C-Log3" to "Canon Cinema Gamut + Canon Log 3",
+            "F-Log2" to "Rec.2020 + Fujifilm F-Log2",
+            "DWG Int" to "DaVinci Wide Gamut + DaVinci Intermediate",
+            "Film Gen5" to "Blackmagic Wide Gamut Gen 5 + Film Gen 5",
+            "Apple Log" to "Rec.2020 + Apple Log",
+            "ACEScct" to "ACES AP1 + ACEScct",
+            "HLG" to "Rec.2020 + Rec.2100 HLG",
+            "Rec.709 / Linear" to "Rec.709 + Rec.709 / Linear"
+        )
+        cstPairs.forEach { (lookName, mapping) ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, (3f * d).toInt(), 0, (3f * d).toInt())
+            }
+            val left = TextView(this).apply {
+                text = lookName
+                setTextColor(textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                TextFitHelper.enforceNoMidWordCut(this)
+                setPadding(0, 0, (10f * d).toInt(), 0)
+            }
+            val right = TextView(this).apply {
+                text = mapping
+                setTextColor(textSecondary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                TextFitHelper.enforceNoMidWordCut(this)
+            }
+            row.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.36f))
+            row.addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.64f))
+            cstCard.addView(row)
+        }
+        val cstLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            topMargin = (4f * d).toInt()
+            bottomMargin = (10f * d).toInt()
+        }
+        body.addView(cstCard, cstLp)
+
         // Creator & License Footer
         val creatorBanner = TextView(this).apply {
             text = "Created by Mohammed Faizan Hashmi"
