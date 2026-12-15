@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="erebus_bg">#000000</color>
+    <color name="erebus_panel">#0E0E10</color>
+    <color name="erebus_panel_elevated">#1A1A1D</color>
+    <color name="erebus_border">#2C2C31</color>
+    <color name="erebus_text_primary">#F4F4F5</color>
+    <color name="erebus_text_secondary">#9B9BA3</color>
+    <color name="erebus_red">#FF2D2D</color>
+    <color name="erebus_amber">#FFB800</color>
+    <color name="erebus_green">#35D07F</color>
+    <color name="erebus_warning_orange">#FF8A1F</color>
+    <color name="erebus_hasselblad_orange">#FF6A00</color>
+    <color name="erebus_overlay_scrim">#B3000000</color>
+</resources>

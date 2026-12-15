@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Erebus" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/erebus_bg</item>
+        <item name="android:colorBackground">@color/erebus_bg</item>
+        <item name="android:statusBarColor">@color/erebus_bg</item>
+        <item name="android:navigationBarColor">@color/erebus_bg</item>
+        <item name="android:textColorPrimary">@color/erebus_text_primary</item>
+        <item name="android:textColorSecondary">@color/erebus_text_secondary</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:hyphenationFrequency">none</item>
+        <item name="android:breakStrategy">simple</item>
+    </style>
+
+    <style name="Erebus" />
+    <style name="Erebus.Text" />
+
+    <style name="Erebus.Wordmark" parent="Erebus">
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:letterSpacing">0.45</item>
+        <item name="android:fontFeatureSettings">smcp</item>
+        <item name="android:textAllCaps">true</item>
+    </style>
+
+    <style name="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:fontFeatureSettings">tnum</item>
+        <item name="android:hyphenationFrequency">none</item>
+        <item name="android:breakStrategy">simple</item>
+        <item name="android:ellipsize">@null</item>
+        <item name="android:textColor">@color/erebus_text_primary</item>
+    </style>
+
+    <style name="Erebus.Text.Label" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">11sp</item>
+        <item name="android:letterSpacing">0.04</item>
+        <item name="android:textColor">@color/erebus_text_secondary</item>
+        <item name="android:textAllCaps">true</item>
+    </style>
+
+    <style name="Erebus.Text.ModeLabel" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:letterSpacing">0.04</item>
+        <item name="android:textAllCaps">true</item>
+        <item name="android:textColor">@color/erebus_text_secondary</item>
+    </style>
+
+    <style name="Erebus.Text.ChipValue" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">13.5sp</item>
+        <item name="android:textColor">@color/erebus_text_primary</item>
+    </style>
+
+    <style name="Erebus.Text.TileValue" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">@color/erebus_text_primary</item>
+    </style>
+
+    <style name="Erebus.Text.DialValue" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">24sp</item>
+        <item name="android:textColor">@color/erebus_amber</item>
+    </style>
+
+    <style name="Erebus.Text.Timecode" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">20sp</item>
+        <item name="android:textColor">@color/erebus_red</item>
+    </style>
+
+    <style name="Erebus.Text.Caption" parent="Erebus.Text.Tabular">
+        <item name="android:textSize">11.5sp</item>
+        <item name="android:textColor">@color/erebus_text_secondary</item>
+    </style>
+
+    <style name="Erebus.Text.SheetTitle" parent="Erebus.Text.Tabular">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">17sp</item>
+        <item name="android:textColor">@color/erebus_text_primary</item>
+    </style>
+
+    <style name="Erebus.Text.Body" parent="Erebus.Text.Tabular">
+        <item name="android:textSize">15sp</item>
+        <item name="android:textColor">@color/erebus_text_primary</item>
+    </style>
+</resources>

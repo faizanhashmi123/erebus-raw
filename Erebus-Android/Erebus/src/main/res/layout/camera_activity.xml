@@ -1,0 +1,411 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.motion.widget.MotionLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/main"
+    android:background="@color/black"
+    app:layoutDescription="@xml/camera_activity_scene"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:id="@+id/preview">
+
+        <androidx.viewpager2.widget.ViewPager2
+            android:id="@+id/previewPager"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"/>
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#55000000"
+            app:layout_constraintLeft_toLeftOf="parent"
+            app:layout_constraintTop_toTopOf="parent">
+
+            <ImageView
+                android:id="@+id/onBackFromPreviewBtn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/outline_arrow_back_24"
+                android:layout_margin="20dp">
+            </ImageView>
+
+            <LinearLayout
+                android:id="@+id/previewProcessingFrame"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_vertical|end"
+                android:orientation="horizontal"
+                android:layout_marginEnd="20dp">
+
+                <com.mikhaellopez.circularprogressbar.CircularProgressBar
+                    android:id="@+id/processingProgress"
+                    android:layout_width="30dp"
+                    android:layout_height="match_parent"
+                    app:cpb_indeterminate_mode="false"
+                    app:cpb_progressbar_color="#ffffff"
+                    app:cpb_progressbar_width="5dp"
+                    app:cpb_round_border="false"/>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:layout_marginLeft="10dp"
+                    android:gravity="center_vertical"
+                    android:text="@string/processing"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small.Bold"></TextView>
+            </LinearLayout>
+        </FrameLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="100dp"
+            android:background="#55000000"
+            android:orientation="horizontal"
+            android:gravity="center"
+            app:layout_constraintLeft_toLeftOf="parent"
+            app:layout_constraintBottom_toBottomOf="parent">
+
+            <TextView
+                android:id="@+id/shareBtn"
+                android:layout_width="70dp"
+                android:layout_height="50dp"
+                android:gravity="center"
+                android:drawableTop="@drawable/baseline_share_24"
+                android:textAppearance="@style/Erebus.TextAppearance.Small"
+                android:text="Share">
+            </TextView>
+
+            <TextView
+                android:id="@+id/openBtn"
+                android:layout_width="70dp"
+                android:layout_height="50dp"
+                android:gravity="center"
+                android:layout_marginLeft="20dp"
+                android:drawableTop="@drawable/baseline_open_in_new_24"
+                android:textAppearance="@style/Erebus.TextAppearance.Small"
+                android:text="Open">
+            </TextView>
+
+        </LinearLayout>
+
+    </androidx.constraintlayout.widget.ConstraintLayout>
+
+    <androidx.constraintlayout.widget.ConstraintLayout
+        android:id="@+id/camera"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <include
+            android:id="@+id/previewFrame"
+            layout="@layout/preview_controls"
+            android:layout_width="0dp"
+            android:layout_height="80dp"
+            android:layout_marginStart="10dp"
+            android:layout_marginEnd="10dp"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent" />
+
+        <FrameLayout
+            android:id="@+id/cameraFrame"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintDimensionRatio="H,3:4"
+            app:layout_constraintLeft_toLeftOf="parent"
+            app:layout_constraintRight_toRightOf="parent"
+            app:layout_constraintTop_toBottomOf="@+id/previewFrame">
+
+            <FrameLayout
+                android:id="@+id/nativeCameraPreview"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
+
+            </FrameLayout>
+
+            <ImageView
+                android:id="@+id/focusLockPointFrame"
+                android:layout_width="75dp"
+                android:layout_height="75dp"
+                android:visibility="invisible"
+                android:src="@drawable/focus_circle" />
+
+            <ImageView android:id="@+id/cameraOverlayClipHigh"
+                android:visibility="gone"
+                android:scaleType="fitXY"
+                app:tint="@color/clipHigh"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <ImageView android:id="@+id/cameraOverlayClipLow"
+                android:visibility="gone"
+                android:scaleType="fitXY"
+                app:tint="@color/clipLow"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+        </FrameLayout>
+
+        <com.erebus.raw.ui.CameraGridLayout
+            android:id="@+id/gridLayout"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            app:layout_constraintTop_toTopOf="@+id/cameraFrame"
+            app:layout_constraintBottom_toBottomOf="@+id/cameraFrame"/>
+
+        <FrameLayout
+            android:id="@+id/cameraSettings"
+            android:visibility="invisible"
+            android:layout_width="match_parent"
+            android:layout_height="250dp"
+            android:background="@drawable/camera_settings_background"
+            android:layout_marginStart="10dp"
+            android:layout_marginEnd="10dp"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintTop_toTopOf="@id/cameraFrame"
+            app:layout_constraintBottom_toBottomOf="@id/cameraFrame">
+
+            <ScrollView
+                android:layout_width="match_parent"
+                android:layout_height="match_parent">
+                <include layout="@layout/camera_settings" />
+            </ScrollView>
+
+        </FrameLayout>
+
+        <LinearLayout
+            android:id="@+id/manualControlsFrame"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:rotation="0"
+            android:padding="10dp"
+            android:visibility="invisible"
+            app:layout_constraintTop_toTopOf="@id/cameraFrame"
+            app:layout_constraintBottom_toBottomOf="@id/cameraFrame"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintEnd_toEndOf="parent">
+
+            <LinearLayout
+                android:id="@+id/cameraSelection"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:orientation="horizontal">
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/exposureCompFrame"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="5dp"
+                android:layout_marginRight="5dp"
+                android:baselineAligned="false">
+
+                <LinearLayout
+                    android:id="@+id/shadowsLayout"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:layout_marginStart="5dp"
+                        android:gravity="center_vertical"
+                        app:drawableStartCompat="@drawable/baseline_tonality_24" />
+
+                    <SeekBar
+                        android:id="@+id/shadowsSeekBar"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:padding="10dp"
+                        android:progress="25"
+                        android:progressBackgroundTint="@color/white"
+                        android:progressTint="@color/white"
+                        android:thumbTint="@color/white" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/exposureLayout"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1">
+
+                    <SeekBar
+                        android:id="@+id/exposureSeekBar"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="10"
+                        android:padding="10dp"
+                        android:progress="5"
+                        android:progressBackgroundTint="@color/white"
+                        android:progressTint="@color/white"
+                        android:thumbTint="@color/white" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="match_parent"
+                        android:drawableStart="@drawable/baseline_wb_sunny_24"
+                        android:drawablePadding="5dp"
+                        android:gravity="center_vertical" />
+
+                </LinearLayout>
+            </LinearLayout>
+
+            <include layout="@layout/manual_controls" />
+
+        </LinearLayout>
+
+        <androidx.constraintlayout.widget.ConstraintLayout
+            android:id="@+id/captureSection"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            app:layout_constraintTop_toBottomOf="@id/cameraFrame"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent">
+
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                app:layout_constraintBottom_toBottomOf="parent"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/captureModeSelection">
+
+                <ImageButton
+                    android:id="@+id/switchCameraBtn"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"
+                    android:layout_gravity="start|center_vertical"
+                    android:layout_marginStart="20dp"
+                    android:background="@drawable/outline_autorenew_24" />
+
+                <ImageView
+                    android:id="@+id/captureBtn"
+                    android:layout_width="65dp"
+                    android:layout_height="match_parent"
+                    android:layout_gravity="center"
+                    android:src="@drawable/capture_btn" />
+
+                <com.mikhaellopez.circularprogressbar.CircularProgressBar
+                    android:id="@+id/captureProgressBar"
+                    android:layout_width="65dp"
+                    android:layout_height="65dp"
+                    android:layout_gravity="center"
+                    android:indeterminate="false"
+                    android:visibility="gone"
+                    app:cpb_background_progressbar_color="@android:color/transparent"
+                    app:cpb_background_progressbar_width="5dp"
+                    app:cpb_progress="50"
+                    app:cpb_progressbar_color="#ffffff"
+                    app:cpb_progressbar_width="5dp"
+                    app:cpb_round_border="false" />
+
+                <de.hdodenhof.circleimageview.CircleImageView
+                    android:id="@+id/capturePreview"
+                    android:layout_gravity="end|center_vertical"
+                    android:layout_marginEnd="20dp"
+                    app:civ_border_width="2dp"
+                    app:civ_border_color="@color/white"
+                    android:layout_width="50dp"
+                    android:layout_height="50dp"/>
+
+            </FrameLayout>
+
+            <LinearLayout
+                android:id="@+id/captureModeSelection"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:orientation="horizontal"
+                app:layout_constraintLeft_toLeftOf="parent"
+                app:layout_constraintTop_toTopOf="parent">
+
+                <TextView
+                    android:id="@+id/nightModeBtn"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:padding="5dp"
+                    android:text="@string/night_mode"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/colorAccent" />
+
+                <TextView
+                    android:id="@+id/zslModeBtn"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:padding="5dp"
+                    android:text="@string/photo_mode"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small" />
+
+                <TextView
+                    android:id="@+id/burstModeBtn"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:padding="5dp"
+                    android:text="@string/burst_mode"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small" />
+
+                <TextView
+                    android:id="@+id/rawVideoModeBtn"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:padding="5dp"
+                    android:text="@string/raw_video_mode"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small" />
+
+            </LinearLayout>
+
+        </androidx.constraintlayout.widget.ConstraintLayout>
+
+        <LinearLayout
+            android:id="@+id/recordingTimer"
+            android:layout_width="85dp"
+            android:layout_height="30dp"
+            android:orientation="horizontal"
+            android:background="@drawable/recording_timer_background"
+            android:layout_marginTop="40dp"
+            android:visibility="gone"
+            app:layout_constraintTop_toTopOf="@+id/cameraFrame"
+            app:layout_constraintLeft_toLeftOf="@+id/cameraFrame"
+            app:layout_constraintRight_toRightOf="@+id/cameraFrame">
+
+            <TextView
+                android:id="@+id/recordingTimerText"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:text="00:00:00"
+                android:textColor="@color/white"
+                android:textAppearance="@style/Erebus.TextAppearance.Medium.Bold"/>
+        </LinearLayout>
+
+        <ImageView
+            android:id="@+id/cameraSettingsBtn"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:src="@drawable/chevron_down"
+            android:padding="5dp"
+            app:layout_constraintBottom_toBottomOf="@+id/previewFrame"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent" />
+
+    </androidx.constraintlayout.widget.ConstraintLayout>
+
+</androidx.constraintlayout.motion.widget.MotionLayout>

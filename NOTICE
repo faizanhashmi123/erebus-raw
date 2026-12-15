@@ -1,0 +1,24 @@
+Erebus RAW (Erebus – RAW Cinema Camera)
+Copyright (C) 2026 Erebus RAW Contributors
+
+This software is a fork of MotionCam:
+  https://github.com/v6p/motioncam
+  Original author: Mirsad Maksumic (and MotionCam contributors)
+  Licensed under the GNU General Public License v3.0 (GPL-3.0).
+
+See the LICENSE file for the full terms of the GNU General Public License v3.0.
+
+Third-Party Components and Notices:
+- Adobe DNG SDK (libMotionCam/thirdparty/dng_sdk) — Adobe DNG SDK License
+- Google Oboe (com.google.oboe:oboe) — Apache License 2.0
+- OpenCV (opencv / opencv_contrib) — Apache License 2.0
+- Halide (https://halide-lang.org) — MIT License
+- Zstandard (facebook/zstd) — BSD-3-Clause / GPL-2.0 dual license
+- Exiv2 (Exiv2/exiv2) — GPL-2.0-or-later
+- Expat (libexpat/libexpat) — MIT License
+- TurboPFor (powturbo/TurboPFor-Integer-Compression) — GPL-2.0 / Apache-2.0 (see upstream LICENSE)
+- json11 (dropbox/json11) — MIT License
+- miniz (richgel999/miniz) — MIT License
+- tinywav — ISC License
+- moodycamel::ConcurrentQueue & BlockingConcurrentQueue — Simplified BSD / Boost License
+- atomic_queue — MIT License

@@ -1,0 +1,350 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <data>
+        <variable name="viewModel" type="com.erebus.raw.model.SettingsViewModel"/>
+    </data>
+
+    <ScrollView
+        android:id="@+id/settingsLayout"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        tools:context=".ui.SettingsFragment">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="10dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/memory_usage"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small.Bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/memory_use_description"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/silver" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/memoryUseText"
+                        android:layout_width="wrap_content"
+                        android:minWidth="@dimen/preview_settings_value_width"
+                        android:layout_height="match_parent"
+                        android:gravity="end|center_vertical"
+                        android:textAppearance="@style/Erebus.TextAppearance.Small" />
+
+                    <SeekBar
+                        android:id="@+id/memoryUseSeekBar"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="1024"
+                        android:paddingTop="@dimen/seekBarPadding"
+                        android:paddingBottom="@dimen/seekBarPadding"
+                        android:progress="@={viewModel.memoryUseMb}" />
+                </LinearLayout>
+
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginEnd="10dp"
+                android:layout_marginBottom="10dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/raw_video_memory_usage"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small.Bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/raw_video_memory_use_description"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/silver" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="10dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/rawVideoMemoryUseText"
+                        android:layout_width="wrap_content"
+                        android:minWidth="@dimen/preview_settings_value_width"
+                        android:layout_height="match_parent"
+                        android:gravity="end|center_vertical"
+                        android:textAppearance="@style/Erebus.TextAppearance.Small" />
+
+                    <SeekBar
+                        android:id="@+id/rawVideoMemoryUseSeekBar"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="1024"
+                        android:paddingTop="@dimen/seekBarPadding"
+                        android:paddingBottom="@dimen/seekBarPadding"
+                        android:progress="@={viewModel.rawVideoMemoryUseMb}" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/rawVideoCompressionLayout"
+                    android:orientation="vertical"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal"/>
+
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/raw_video_storage_folder"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small.Bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/raw_video_storage_folder_description"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/silver" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/rawVideoStorageSelectBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:backgroundTint="@color/acceptAction"
+                        android:text="@string/select"/>
+
+                    <Button
+                        android:id="@+id/rawVideoStorageClearBtn"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:backgroundTint="@color/cancelAction"
+                        android:text="@string/clear"/>
+
+                    <HorizontalScrollView
+                        android:layout_width="fill_parent"
+                        android:layout_height="fill_parent">
+
+                        <TextView
+                            android:id="@+id/rawVideoStorageFolder"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minHeight="36dp"
+                            android:textAppearance="@style/Erebus.TextAppearance.VerySmall"
+                            android:gravity="center_vertical"
+                            android:padding="5dp"
+                            android:textColor="@color/white" />
+
+                    </HorizontalScrollView>
+
+                </LinearLayout>
+
+                <CheckBox
+                    android:id="@+id/splitStorageBtn"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/white"
+                    android:checked="@={viewModel.splitRawVideoStorage}"
+                    android:text="@string/split_storage_option">
+                </CheckBox>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/split_storage_description"
+                    android:visibility="visible"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/silver" />
+
+                <LinearLayout
+                    android:id="@+id/splitStorageLayout"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:visibility="gone"
+                    android:layout_marginBottom="5dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/rawVideoStorageSelectBtn2"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:backgroundTint="@color/acceptAction"
+                        android:text="@string/select"/>
+
+                    <Button
+                        android:id="@+id/rawVideoStorageClearBtn2"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:backgroundTint="@color/cancelAction"
+                        android:text="@string/clear"/>
+
+                    <HorizontalScrollView
+                        android:layout_width="fill_parent"
+                        android:layout_height="fill_parent">
+
+                        <TextView
+                            android:id="@+id/rawVideoStorageFolder2"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:minHeight="36dp"
+                            android:textAppearance="@style/Erebus.TextAppearance.VerySmall"
+                            android:gravity="center_vertical"
+                            android:padding="5dp"
+                            android:textColor="@color/white" />
+
+                    </HorizontalScrollView>
+
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginEnd="10dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/jpeg_quality"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small.Bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/jpeg_quality_description"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/silver" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="10dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/jpegQualityText"
+                        android:layout_width="wrap_content"
+                        android:minWidth="@dimen/preview_settings_value_width"
+                        android:layout_height="match_parent"
+                        android:gravity="end|center_vertical"
+                        android:textAppearance="@style/Erebus.TextAppearance.Small" />
+
+                    <SeekBar
+                        android:id="@+id/jpegQualitySeekBar"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:max="100"
+                        android:paddingTop="@dimen/seekBarPadding"
+                        android:paddingBottom="@dimen/seekBarPadding"
+                    android:progress="@={viewModel.jpegQuality}" />
+
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="5dp"
+                    android:text="@string/capture_mode"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small.Bold" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/capture_mode_description"
+                    android:textAppearance="@style/Erebus.TextAppearance.Small"
+                    android:textColor="@color/silver"
+                    android:layout_marginBottom="5dp"/>
+
+                <RadioGroup
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:padding="10dp"
+                    android:orientation="vertical">
+
+                    <RadioButton
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/white"
+                        android:layout_weight="1"
+                        android:layout_marginBottom="5dp"
+                        android:text="@string/raw10"
+                        android:checked="@={viewModel.raw10}"/>
+
+                    <RadioButton
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/white"
+                        android:layout_weight="1"
+                        android:layout_marginBottom="5dp"
+                        android:text="@string/raw12"
+                        android:checked="@={viewModel.raw12}"/>
+
+                    <RadioButton
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:textColor="@color/white"
+                        android:text="@string/raw16"
+                        android:checked="@={viewModel.raw16}"/>
+                </RadioGroup>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:autoLink="web"
+                    android:layout_marginTop="10dp"
+                    android:layout_marginBottom="20dp"
+                    android:text="@string/support_page_text"
+                    android:textAlignment="textStart" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</layout>
+

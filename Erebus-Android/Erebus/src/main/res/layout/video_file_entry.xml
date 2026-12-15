@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/clipCardRoot"
+    android:layout_width="match_parent"
+    android:layout_height="122dp"
+    android:layout_margin="3dp"
+    android:background="@drawable/bg_erebus_card"
+    android:clickable="true"
+    android:clipToOutline="true"
+    android:focusable="true">
+
+    <ImageView
+        android:id="@+id/clipThumbnail"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="Clip preview"
+        android:scaleType="centerCrop" />
+
+    <TextView
+        android:id="@+id/clipThumbPlaceholder"
+        style="@style/Erebus.Text.Caption"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:text="RAW"
+        android:textColor="@color/erebus_text_secondary" />
+
+    <!-- Top-left pill tag: RAW 4K 24 | LOG 4K 24 | DNG -->
+    <TextView
+        android:id="@+id/clipGridBadge"
+        style="@style/Erebus.Text.Label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="5dp"
+        android:background="#B8000000"
+        android:paddingStart="6dp"
+        android:paddingTop="2dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="2dp"
+        android:text="RAW"
+        android:textAllCaps="false"
+        android:textColor="@color/erebus_amber"
+        android:textSize="11sp"
+        android:textStyle="bold" />
+
+    <!-- Bottom-left status badge if Exporting/Recoverable -->
+    <TextView
+        android:id="@+id/videoStatusText"
+        style="@style/Erebus.Text.Label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_margin="5dp"
+        android:background="#CC000000"
+        android:paddingStart="6dp"
+        android:paddingTop="2dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="2dp"
+        android:textColor="@color/erebus_green"
+        android:textSize="11sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
+    <!-- Bottom-right duration tag: 00:12 -->
+    <TextView
+        android:id="@+id/clipDurationBadge"
+        style="@style/Erebus.Text.Caption"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="5dp"
+        android:background="#B8000000"
+        android:paddingStart="6dp"
+        android:paddingTop="2dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="2dp"
+        android:text="00:12"
+        android:textColor="@color/erebus_text_primary"
+        android:textSize="11sp" />
+
+    <ProgressBar
+        android:id="@+id/progressBar"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="4dp"
+        android:layout_gravity="bottom"
+        android:progressBackgroundTint="@color/erebus_border"
+        android:progressTint="@color/erebus_amber"
+        android:visibility="gone" />
+
+</FrameLayout>

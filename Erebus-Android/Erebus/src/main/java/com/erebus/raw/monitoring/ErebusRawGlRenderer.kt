@@ -1,0 +1,1291 @@
+/*
+ * Copyright (C) 2026 Erebus RAW Contributors
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ */
+
+package com.erebus.raw.monitoring
+
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig as Egl14Config
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.view.Surface
+import com.erebus.raw.camera.NativeCamera
+import com.erebus.raw.cinema.CropPreset
+import com.erebus.raw.cinema.LogProfileMath
+import com.erebus.raw.cinema.NormRectF
+import com.erebus.raw.cinema.PreviewCurve
+import com.erebus.raw.logging.ErebusLogger
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.microedition.khronos.egl.EGL10
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay as Egl10Display
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+
+class ErebusRecordableEglConfigChooser : GLSurfaceView.EGLConfigChooser {
+    override fun chooseConfig(egl: EGL10, display: Egl10Display): EGLConfig {
+        val attrsList = listOf(
+            intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
+                0x3142, 1, // EGL_RECORDABLE_ANDROID
+                EGL10.EGL_NONE
+            ),
+            intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_RENDERABLE_TYPE, 0x0040,
+                EGL10.EGL_NONE
+            ),
+            intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_NONE
+            )
+        )
+        val numConfigs = IntArray(1)
+        val configs = arrayOfNulls<EGLConfig>(1)
+        for (attrs in attrsList) {
+            if (egl.eglChooseConfig(display, attrs, configs, 1, numConfigs) && numConfigs[0] > 0 && configs[0] != null) {
+                return configs[0]!!
+            }
+        }
+        throw IllegalStateException("No compatible ES3/RGBA8 EGLConfig available")
+    }
+}
+
+data class EncoderSurfaceSink(
+    val surface: Surface,
+    val width: Int,
+    val height: Int,
+    val rotationDeg: Int,
+    val startMonoNs: Long,
+    val targetFps: Double,
+    val bitDepth: Int = 8,
+    val onFrameEncoded: (Long) -> Unit
+)
+
+/**
+ * Immutable GPU monitoring parameters consumed lock-free on each GL draw pass.
+ */
+data class GlMonitoringConfig(
+    val previewCurve: PreviewCurve = PreviewCurve.DEFAULT_LOG,
+    val monitorAsRec709: Boolean = false,
+    val lutEnabled: Boolean = false,
+    val manualWb: Boolean = false,
+    val manualWbGains: FloatArray = floatArrayOf(1f, 1f, 1f),
+    val falseColourEnabled: Boolean = false,
+    val zebraThresholdPct: Int = 0,
+    val focusPeakingLevel: Int = 0, // 0=OFF, 1=LOW, 2=HIGH
+    val histogramEnabled: Boolean = false,
+    val waveformEnabled: Boolean = false,
+    val magnifyEnabled: Boolean = false,
+    val focusPivotX: Float = 0.5f,
+    val focusPivotY: Float = 0.5f,
+    val displayRotationDeg: Int = 90,
+    val isFakeCamera: Boolean = true,
+    val cropPreset: CropPreset = CropPreset.FULL,
+    val cropNormRect: NormRectF = NormRectF(0f, 0f, 1f, 1f),
+    val burnCropIntoExport: Boolean = false,
+    val oesManualWbDelta: FloatArray = floatArrayOf(1f, 1f, 1f),
+    val customRec709ToTarget: FloatArray? = null,
+    val colorChroma: Float = 1.0f,
+    val colorShadow: Float = 0.0f
+)
+
+/**
+ * OpenGL ES 3.0 renderer consuming packed RAW10/RAW12/RAW16 sensor buffers directly on GPU.
+ * Performs unpacking, black/white normalization, Bayer demosaic, WB gains, 3x3 CCM,
+ * Log/Rec709/Linear curves, optional 3D .cube LUT, zebras, Sobel focus peaking,
+ * false colour, 2x magnify zoom, and GPU-downsampled FBO scopes without CPU demosaicing.
+ */
+class ErebusRawGlRenderer(
+    private val scopeCallback: (rgba: ByteBuffer, w: Int, h: Int) -> Unit
+) : GLSurfaceView.Renderer {
+
+    companion object {
+        private const val TAG = "ErebusRawGlRenderer"
+        const val SCOPE_WIDTH = 160
+        const val SCOPE_HEIGHT = 90
+
+        private val FULLSCREEN_QUAD = floatArrayOf(
+            // x, y, u, v
+            -1f, -1f, 0f, 0f,
+             1f, -1f, 1f, 0f,
+            -1f,  1f, 0f, 1f,
+             1f,  1f, 1f, 1f
+        )
+
+        internal const val VERTEX_SHADER = """#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+        internal const val SHARED_UNIFORMS_AND_MATH_GLSL = """
+uniform sampler3D uLutTex;
+
+uniform ivec2 uImageSize;
+uniform int uRowStride;
+uniform int uPixelFormat;   // 0=RAW10, 1=RAW12, 2=RAW16
+uniform int uCfaPattern;    // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
+uniform int uRotationDeg;   // 0, 90, 180, 270
+uniform float uViewportAspect;
+uniform int uScopeMode;     // 0=display, 1=scope FBO (no overlays/zoom)
+
+uniform vec4 uBlackLevel;
+uniform float uWhiteLevel;
+uniform vec3 uWbGains;
+uniform mat3 uCamToSrgb;
+uniform mat3 uRec709ToTarget;
+uniform mat3 uTargetToRec709;
+
+uniform int uCurveMode;     // 0..11 matching PreviewCurve.id
+uniform int uMonitorRec709; // 1 = apply Target->Rec.709 display transform on screen preview only
+uniform int uLutEnabled;
+uniform int uLutSize;
+uniform vec3 uLutDomainMin;
+uniform vec3 uLutDomainMax;
+
+uniform int uFalseColour;
+uniform float uZebraThreshold;
+uniform int uPeakingLevel;
+uniform float uMagnifyScale;
+uniform vec2 uFocusPivot;
+uniform int uBurnCrop;
+uniform vec4 uCropBounds;   // (left, top, right, bottom) in top-down display UV
+uniform float uColorChroma;
+uniform float uColorShadow;
+
+float encodeRec709(float x) {
+    float c = clamp(x, 0.0, 1.0);
+    return (c < 0.018) ? (4.5 * c) : clamp(1.099 * pow(max(c, 1e-6), 0.45) - 0.099, 0.0, 1.0);
+}
+
+float decodeRec709(float y) {
+    float c = clamp(y, 0.0, 1.0);
+    return (c < 0.081) ? (c / 4.5) : pow(max((c + 0.099) / 1.099, 1e-6), 1.0 / 0.45);
+}
+
+float encodeCurveScalar(float xIn, int mode) {
+    float x = (mode == 9) ? xIn : max(xIn, 0.0);
+    float outVal = 0.0;
+    if (mode == 0) {
+        outVal = encodeRec709(x);
+    } else if (mode == 1) {
+        outVal = clamp(x, 0.0, 1.0);
+    } else if (mode == 2) {
+        outVal = (x < 0.005)
+            ? (8.28360593 * x + 0.09246575)
+            : (0.08692876 * log(max(x + 0.00549407, 1e-6)) + 0.53001334);
+    } else if (mode == 3) {
+        outVal = (x <= 0.010591)
+            ? (5.367655 * x + 0.092809)
+            : (0.247190 * (log(max(5.555556 * x + 0.052272, 1e-6)) * 0.4342944819) + 0.385537);
+    } else if (mode == 4) {
+        outVal = (x < 0.01125)
+            ? ((x * (171.2102947 - 95.0) / 0.01125 + 95.0) / 1023.0)
+            : ((420.0 + (log(max((x + 0.01) / 0.19, 1e-6)) * 0.4342944819) * 261.5) / 1023.0);
+    } else if (mode == 5) {
+        outVal = (x < 0.01)
+            ? (5.6 * x + 0.125)
+            : (0.241514 * (log(max(x + 0.00873, 1e-6)) * 0.4342944819) + 0.598206);
+    } else if (mode == 6) {
+        float t = x / 0.9;
+        outVal = (t <= 0.014)
+            ? (1.9754798 * t + 0.12512219)
+            : (0.36726845 * (log(max(14.98325 * t + 1.0, 1e-6)) * 0.4342944819) + 0.12240537);
+    } else if (mode == 7) {
+        outVal = (x < 0.000889)
+            ? (8.799461 * x + 0.092864)
+            : (0.245281 * (log(max(5.555556 * x + 0.064829, 1e-6)) * 0.4342944819) + 0.384316);
+    } else if (mode == 8) {
+        outVal = (x <= 0.00262409)
+            ? (x * 10.44426855)
+            : ((log2(max(x + 0.0075, 1e-6)) + 7.0) * 0.07329248);
+    } else if (mode == 9) {
+        float r0 = -0.05641088;
+        if (x < r0) {
+            outVal = 0.0;
+        } else if (x < 0.01) {
+            float d = x - r0;
+            outVal = 47.28711236 * d * d;
+        } else {
+            outVal = 0.08550479 * log2(max(x + 0.00964052, 1e-6)) + 0.69336945;
+        }
+    } else if (mode == 10) {
+        outVal = (x <= 0.0078125)
+            ? (10.54023774 * x + 0.07290553)
+            : ((log2(max(x, 1e-6)) + 9.72) / 17.52);
+    } else {
+        float c = clamp(x, 0.0, 1.0);
+        outVal = (c <= 0.08333333)
+            ? sqrt(max(3.0 * c, 0.0))
+            : (0.17883277 * log(max(12.0 * c - 0.28466892, 1e-6)) + 0.55991073);
+    }
+    return clamp(outVal, 0.0, 1.0);
+}
+
+float decodeCurveScalar(float yIn, int mode) {
+    float y = clamp(yIn, 0.0, 1.0);
+    if (mode == 0) return decodeRec709(y);
+    if (mode == 1) return y;
+    if (mode == 2) {
+        return (y < 0.13388378)
+            ? (y - 0.09246575) / 8.28360593
+            : (exp(clamp((y - 0.53001334) / 0.08692876, -15.0, 8.0)) - 0.00549407);
+    }
+    if (mode == 3) {
+        return (y <= 0.14965783)
+            ? (y - 0.092809) / 5.367655
+            : ((pow(10.0, clamp((y - 0.385537) / 0.247190, -10.0, 4.0)) - 0.052272) / 5.555556);
+    }
+    if (mode == 4) {
+        return (y < (171.2102947 / 1023.0))
+            ? ((y * 1023.0 - 95.0) * 0.01125 / (171.2102947 - 95.0))
+            : (pow(10.0, clamp((y * 1023.0 - 420.0) / 261.5, -10.0, 4.0)) * 0.19 - 0.01);
+    }
+    if (mode == 5) {
+        return (y < 0.181)
+            ? (y - 0.125) / 5.6
+            : (pow(10.0, clamp((y - 0.598206) / 0.241514, -10.0, 4.0)) - 0.00873);
+    }
+    if (mode == 6) {
+        float t = (y <= 0.15277891)
+            ? ((y - 0.12512219) / 1.9754798)
+            : ((pow(10.0, clamp((y - 0.12240537) / 0.36726845, -10.0, 4.0)) - 1.0) / 14.98325);
+        return t * 0.9;
+    }
+    if (mode == 7) {
+        return (y < 0.10068669)
+            ? (y - 0.092864) / 8.799461
+            : ((pow(10.0, clamp((y - 0.384316) / 0.245281, -10.0, 4.0)) - 0.064829) / 5.555556);
+    }
+    if (mode == 8) {
+        return (y <= 0.02740668)
+            ? (y / 10.44426855)
+            : (exp2(clamp(y / 0.07329248 - 7.0, -20.0, 10.0)) - 0.0075);
+    }
+    if (mode == 9) {
+        float r0 = -0.05641088;
+        if (y <= 0.0) return r0;
+        if (y < 0.20813634) return r0 + sqrt(max(y / 47.28711236, 0.0));
+        return exp2(clamp((y - 0.69336945) / 0.08550479, -20.0, 10.0)) - 0.00964052;
+    }
+    if (mode == 10) {
+        return (y <= 0.15525114)
+            ? ((y - 0.07290553) / 10.54023774)
+            : exp2(clamp(y * 17.52 - 9.72, -20.0, 10.0));
+    }
+    return (y <= 0.5)
+        ? ((y * y) / 3.0)
+        : ((exp(clamp((y - 0.55991073) / 0.17883277, -15.0, 10.0)) + 0.28466892) / 12.0);
+}
+
+vec3 applyCurve(vec3 lin) {
+    vec3 c = (uCurveMode == 9) ? lin : max(lin, vec3(0.0));
+    return vec3(
+        encodeCurveScalar(c.r, uCurveMode),
+        encodeCurveScalar(c.g, uCurveMode),
+        encodeCurveScalar(c.b, uCurveMode)
+    );
+}
+
+vec3 applyMonitorRec709(vec3 encodedLog) {
+    vec3 targetLin = vec3(
+        decodeCurveScalar(encodedLog.r, uCurveMode),
+        decodeCurveScalar(encodedLog.g, uCurveMode),
+        decodeCurveScalar(encodedLog.b, uCurveMode)
+    );
+    vec3 rec709Lin = max(vec3(0.0), uTargetToRec709 * targetLin);
+    return vec3(encodeRec709(rec709Lin.r), encodeRec709(rec709Lin.g), encodeRec709(rec709Lin.b));
+}
+
+vec3 mapFalseColour(float v) {
+    if (v < 0.02) return vec3(0.42, 0.12, 0.72);
+    if (v < 0.14) return vec3(0.12, 0.35, 0.88);
+    if (v < 0.36) return vec3(0.16, 0.65, 0.65);
+    if (v < 0.44) return vec3(0.18, 0.74, 0.36);
+    if (v < 0.54) return vec3(0.88, 0.48, 0.62);
+    if (v < 0.70) return vec3(v * 0.85);
+    if (v < 0.88) return vec3(0.90, 0.72, 0.08);
+    if (v < 0.98) return vec3(0.92, 0.42, 0.10);
+    return vec3(0.88, 0.14, 0.14);
+}
+
+vec2 rotateScreenUv(vec2 uv, int deg) {
+    if (deg == 90)  return vec2(uv.y, 1.0 - uv.x);
+    if (deg == 180) return vec2(1.0 - uv.x, 1.0 - uv.y);
+    if (deg == 270) return vec2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+bool computeSensorUv(out vec2 outSensorUv) {
+    if (uImageSize.x <= 1 || uImageSize.y <= 1) {
+        return false;
+    }
+    vec2 uv = vUv;
+    vec2 cropSpan = (uBurnCrop == 1) ? max(vec2(0.01), uCropBounds.zw - uCropBounds.xy) : vec2(1.0);
+    if (uScopeMode == 0) {
+        float baseImgW = (uRotationDeg == 90 || uRotationDeg == 270) ? float(uImageSize.y) : float(uImageSize.x);
+        float baseImgH = (uRotationDeg == 90 || uRotationDeg == 270) ? float(uImageSize.x) : float(uImageSize.y);
+        float imgW = baseImgW * cropSpan.x;
+        float imgH = baseImgH * cropSpan.y;
+        float imgAspect = imgW / max(1.0, imgH);
+        vec2 fitUv = uv;
+        if (uViewportAspect > imgAspect) {
+            float scale = uViewportAspect / imgAspect;
+            fitUv.x = (uv.x - 0.5) * scale + 0.5;
+        } else {
+            float scale = imgAspect / uViewportAspect;
+            fitUv.y = (uv.y - 0.5) * scale + 0.5;
+        }
+        vec2 glPivot = vec2(uFocusPivot.x, 1.0 - uFocusPivot.y);
+        fitUv = (fitUv - glPivot) / max(1.0, uMagnifyScale) + glPivot;
+        if (fitUv.x < 0.0 || fitUv.x > 1.0 || fitUv.y < 0.0 || fitUv.y > 1.0) {
+            return false;
+        }
+        uv = fitUv;
+    }
+    vec2 topDownUv = vec2(uv.x, 1.0 - uv.y);
+    if (uBurnCrop == 1) {
+        topDownUv = uCropBounds.xy + topDownUv * cropSpan;
+    }
+    outSensorUv = clamp(rotateScreenUv(topDownUv, uRotationDeg), 0.0, 0.9999);
+    return true;
+}
+
+vec4 finishMonitoringPass(vec3 linearRec709, float peakGrad) {
+    vec3 adjustedLinear = max(vec3(0.0), linearRec709);
+    if (abs(uColorShadow) > 0.0001) {
+        float lum = dot(adjustedLinear, vec3(0.2126, 0.7152, 0.0722));
+        float shadowMask = exp(-lum * 8.0);
+        adjustedLinear = max(vec3(0.0), adjustedLinear + vec3(uColorShadow * 0.08 * shadowMask));
+    }
+    if (abs(uColorChroma - 1.0) > 0.0001) {
+        float lum = dot(adjustedLinear, vec3(0.2126, 0.7152, 0.0722));
+        adjustedLinear = max(vec3(0.0), vec3(lum) + (adjustedLinear - vec3(lum)) * uColorChroma);
+    }
+    vec3 targetLinear = uRec709ToTarget * adjustedLinear;
+    vec3 graded = applyCurve(targetLinear);
+
+    if (uLutEnabled == 1 && uLutSize >= 2) {
+        vec3 span = max(vec3(1e-4), uLutDomainMax - uLutDomainMin);
+        vec3 lutCoord = clamp((graded - uLutDomainMin) / span, 0.0, 1.0);
+        float fSize = float(uLutSize);
+        vec3 uvLut = lutCoord * ((fSize - 1.0) / fSize) + vec3(0.5 / fSize);
+        graded = clamp(texture(uLutTex, uvLut).rgb, 0.0, 1.0);
+        if (uMonitorRec709 == 1 && uCurveMode != 0) {
+            graded = applyMonitorRec709(graded);
+        }
+    } else if (uMonitorRec709 == 1 && uCurveMode != 0) {
+        graded = applyMonitorRec709(graded);
+    }
+
+    if (uScopeMode == 1) {
+        return vec4(graded, 1.0);
+    }
+
+    float ire = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    vec3 displayRgb = graded;
+
+    if (uFalseColour == 1) {
+        displayRgb = mapFalseColour(ire);
+    }
+
+    if (uZebraThreshold > 0.0 && ire * 100.0 >= uZebraThreshold) {
+        float stripe = mod(floor(gl_FragCoord.x + gl_FragCoord.y), 8.0);
+        displayRgb = (stripe < 3.0) ? vec3(0.90) : vec3(0.07);
+    }
+
+    if (uPeakingLevel > 0) {
+        float thresh = (uPeakingLevel == 2) ? 0.075 : 0.14;
+        if (peakGrad > thresh) {
+            displayRgb = mix(displayRgb, vec3(0.208, 0.816, 0.498), 0.90);
+        }
+    }
+
+    return vec4(displayRgb, 1.0);
+}
+"""
+
+        private const val FRAGMENT_SHADER = """#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2D;
+precision highp sampler3D;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform usampler2D uRawTex;
+""" + SHARED_UNIFORMS_AND_MATH_GLSL + """
+
+float readNormBayer(int x, int y) {
+    int cx = clamp(x, 0, uImageSize.x - 1);
+    int cy = clamp(y, 0, uImageSize.y - 1);
+    uint rawVal = 0u;
+
+    if (uPixelFormat == 0) {
+        // MIPI RAW10: 4 pixels in 5 bytes
+        int group = cx >> 2;
+        int lane = cx & 3;
+        int byteX = group * 5;
+        uint hi = texelFetch(uRawTex, ivec2(byteX + lane, cy), 0).r;
+        uint lsb = texelFetch(uRawTex, ivec2(byteX + 4, cy), 0).r;
+        rawVal = (hi << 2u) | ((lsb >> uint(lane * 2)) & 3u);
+    } else if (uPixelFormat == 1) {
+        // MIPI RAW12: 2 pixels in 3 bytes
+        int pair = cx >> 1;
+        int lane = cx & 1;
+        int byteX = pair * 3;
+        uint hi = texelFetch(uRawTex, ivec2(byteX + lane, cy), 0).r;
+        uint lsb = texelFetch(uRawTex, ivec2(byteX + 2, cy), 0).r;
+        rawVal = (hi << 4u) | ((lsb >> uint(lane * 4)) & 15u);
+    } else {
+        // RAW16 little-endian: 1 pixel in 2 bytes
+        int byteX = cx * 2;
+        uint lo = texelFetch(uRawTex, ivec2(byteX, cy), 0).r;
+        uint hi = texelFetch(uRawTex, ivec2(byteX + 1, cy), 0).r;
+        rawVal = (hi << 8u) | lo;
+    }
+
+    int idx = (cy & 1) * 2 + (cx & 1);
+    float bl = (idx == 0) ? uBlackLevel.x : (idx == 1) ? uBlackLevel.y : (idx == 2) ? uBlackLevel.z : uBlackLevel.w;
+    float denom = max(1.0, uWhiteLevel - bl);
+    return clamp((float(rawVal) - bl) / denom, 0.0, 1.0);
+}
+
+vec3 sampleQuad(int ex, int ey) {
+    float p00 = readNormBayer(ex,     ey);
+    float p10 = readNormBayer(ex + 1, ey);
+    float p01 = readNormBayer(ex,     ey + 1);
+    float p11 = readNormBayer(ex + 1, ey + 1);
+
+    if (uCfaPattern == 0) {
+        return vec3(p00, 0.5 * (p10 + p01), p11);
+    } else if (uCfaPattern == 1) {
+        return vec3(p10, 0.5 * (p00 + p11), p01);
+    } else if (uCfaPattern == 2) {
+        return vec3(p01, 0.5 * (p00 + p11), p10);
+    }
+    return vec3(p11, 0.5 * (p10 + p01), p00);
+}
+
+vec3 demosaicBilinear(vec2 pxCoord) {
+    vec2 quadPos = pxCoord * 0.5 - vec2(0.5);
+    vec2 base = floor(quadPos);
+    vec2 f = clamp(quadPos - base, 0.0, 1.0);
+    int ex = int(base.x) * 2;
+    int ey = int(base.y) * 2;
+
+    vec3 c00 = sampleQuad(ex,     ey);
+    vec3 c10 = sampleQuad(ex + 2, ey);
+    vec3 c01 = sampleQuad(ex,     ey + 2);
+    vec3 c11 = sampleQuad(ex + 2, ey + 2);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+void main() {
+    vec2 sensorUv;
+    if (!computeSensorUv(sensorUv)) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    vec2 pxCoord = sensorUv * vec2(uImageSize);
+    vec3 camRgb = demosaicBilinear(pxCoord);
+    vec3 linearRec709 = max(vec3(0.0), uCamToSrgb * (camRgb * uWbGains));
+
+    float peakGrad = 0.0;
+    if (uPeakingLevel > 0) {
+        int ex = clamp(int(pxCoord.x) & ~1, 2, uImageSize.x - 4);
+        int ey = clamp(int(pxCoord.y) & ~1, 2, uImageSize.y - 4);
+        float cL = dot(sampleQuad(ex - 2, ey), vec3(0.299, 0.587, 0.114));
+        float cR = dot(sampleQuad(ex + 2, ey), vec3(0.299, 0.587, 0.114));
+        float cU = dot(sampleQuad(ex, ey - 2), vec3(0.299, 0.587, 0.114));
+        float cD = dot(sampleQuad(ex, ey + 2), vec3(0.299, 0.587, 0.114));
+        peakGrad = abs(cR - cL) + abs(cD - cU);
+    }
+
+    fragColor = finishMonitoringPass(linearRec709, peakGrad);
+}
+"""
+
+        private const val OES_FRAGMENT_SHADER = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform samplerExternalOES uOesTex;
+uniform mat4 uOesTexMatrix;
+uniform vec3 uOesWbDelta;
+""" + SHARED_UNIFORMS_AND_MATH_GLSL + """
+vec2 mapOesUv(vec2 sensorUv) {
+    vec4 t = uOesTexMatrix * vec4(sensorUv.x, 1.0 - sensorUv.y, 0.0, 1.0);
+    return clamp(t.xy, 0.0, 1.0);
+}
+
+void main() {
+    vec2 sensorUv;
+    if (!computeSensorUv(sensorUv)) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    vec3 srgb = texture(uOesTex, mapOesUv(sensorUv)).rgb;
+    vec3 linearRec709 = vec3(decodeRec709(srgb.r), decodeRec709(srgb.g), decodeRec709(srgb.b)) * uOesWbDelta;
+
+    float peakGrad = 0.0;
+    if (uPeakingLevel > 0) {
+        vec2 stepUv = 2.0 / max(vec2(16.0), vec2(uImageSize));
+        float cL = dot(texture(uOesTex, mapOesUv(sensorUv - vec2(stepUv.x, 0.0))).rgb, vec3(0.299, 0.587, 0.114));
+        float cR = dot(texture(uOesTex, mapOesUv(sensorUv + vec2(stepUv.x, 0.0))).rgb, vec3(0.299, 0.587, 0.114));
+        float cU = dot(texture(uOesTex, mapOesUv(sensorUv - vec2(0.0, stepUv.y))).rgb, vec3(0.299, 0.587, 0.114));
+        float cD = dot(texture(uOesTex, mapOesUv(sensorUv + vec2(0.0, stepUv.y))).rgb, vec3(0.299, 0.587, 0.114));
+        peakGrad = abs(cR - cL) + abs(cD - cU);
+    }
+
+    fragColor = finishMonitoringPass(linearRec709, peakGrad);
+}
+"""
+        internal fun compileProgramShared(vsSrc: String, fsSrc: String): Int {
+            val vs = compileShaderShared(GLES30.GL_VERTEX_SHADER, vsSrc)
+            val fs = compileShaderShared(GLES30.GL_FRAGMENT_SHADER, fsSrc)
+            if (vs == 0 || fs == 0) return 0
+            val prog = GLES30.glCreateProgram()
+            GLES30.glAttachShader(prog, vs)
+            GLES30.glAttachShader(prog, fs)
+            GLES30.glLinkProgram(prog)
+            val status = IntArray(1)
+            GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
+            if (status[0] == 0) {
+                ErebusLogger.e(TAG, "GL program link error: ${GLES30.glGetProgramInfoLog(prog)}")
+                GLES30.glDeleteProgram(prog)
+                return 0
+            }
+            GLES30.glDeleteShader(vs)
+            GLES30.glDeleteShader(fs)
+            return prog
+        }
+
+        private fun compileShaderShared(type: Int, src: String): Int {
+            val id = GLES30.glCreateShader(type)
+            GLES30.glShaderSource(id, src)
+            GLES30.glCompileShader(id)
+            val status = IntArray(1)
+            GLES30.glGetShaderiv(id, GLES30.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                ErebusLogger.e(TAG, "GL shader compile error ($type): ${GLES30.glGetShaderInfoLog(id)}")
+                GLES30.glDeleteShader(id)
+                return 0
+            }
+            return id
+        }
+    }
+
+    private class ProgramUniforms(prog: Int) {
+        val uSourceTexLoc = GLES30.glGetUniformLocation(prog, if (GLES30.glGetUniformLocation(prog, "uRawTex") >= 0) "uRawTex" else "uOesTex")
+        val uOesTexMatrixLoc = GLES30.glGetUniformLocation(prog, "uOesTexMatrix")
+        val uOesWbDeltaLoc = GLES30.glGetUniformLocation(prog, "uOesWbDelta")
+        val uLutTexLoc = GLES30.glGetUniformLocation(prog, "uLutTex")
+        val uImageSizeLoc = GLES30.glGetUniformLocation(prog, "uImageSize")
+        val uRowStrideLoc = GLES30.glGetUniformLocation(prog, "uRowStride")
+        val uPixelFormatLoc = GLES30.glGetUniformLocation(prog, "uPixelFormat")
+        val uCfaPatternLoc = GLES30.glGetUniformLocation(prog, "uCfaPattern")
+        val uRotationDegLoc = GLES30.glGetUniformLocation(prog, "uRotationDeg")
+        val uViewportAspectLoc = GLES30.glGetUniformLocation(prog, "uViewportAspect")
+        val uScopeModeLoc = GLES30.glGetUniformLocation(prog, "uScopeMode")
+        val uBlackLevelLoc = GLES30.glGetUniformLocation(prog, "uBlackLevel")
+        val uWhiteLevelLoc = GLES30.glGetUniformLocation(prog, "uWhiteLevel")
+        val uWbGainsLoc = GLES30.glGetUniformLocation(prog, "uWbGains")
+        val uCamToSrgbLoc = GLES30.glGetUniformLocation(prog, "uCamToSrgb")
+        val uRec709ToTargetLoc = GLES30.glGetUniformLocation(prog, "uRec709ToTarget")
+        val uTargetToRec709Loc = GLES30.glGetUniformLocation(prog, "uTargetToRec709")
+        val uCurveModeLoc = GLES30.glGetUniformLocation(prog, "uCurveMode")
+        val uMonitorRec709Loc = GLES30.glGetUniformLocation(prog, "uMonitorRec709")
+        val uLutEnabledLoc = GLES30.glGetUniformLocation(prog, "uLutEnabled")
+        val uLutSizeLoc = GLES30.glGetUniformLocation(prog, "uLutSize")
+        val uLutDomainMinLoc = GLES30.glGetUniformLocation(prog, "uLutDomainMin")
+        val uLutDomainMaxLoc = GLES30.glGetUniformLocation(prog, "uLutDomainMax")
+        val uFalseColourLoc = GLES30.glGetUniformLocation(prog, "uFalseColour")
+        val uZebraThresholdLoc = GLES30.glGetUniformLocation(prog, "uZebraThreshold")
+        val uPeakingLevelLoc = GLES30.glGetUniformLocation(prog, "uPeakingLevel")
+        val uMagnifyScaleLoc = GLES30.glGetUniformLocation(prog, "uMagnifyScale")
+        val uFocusPivotLoc = GLES30.glGetUniformLocation(prog, "uFocusPivot")
+        val uBurnCropLoc = GLES30.glGetUniformLocation(prog, "uBurnCrop")
+        val uCropBoundsLoc = GLES30.glGetUniformLocation(prog, "uCropBounds")
+        val uColorChromaLoc = GLES30.glGetUniformLocation(prog, "uColorChroma")
+        val uColorShadowLoc = GLES30.glGetUniformLocation(prog, "uColorShadow")
+    }
+
+    private val configRef = AtomicReference(GlMonitoringConfig())
+    private val pendingLutRef = AtomicReference<CubeLut3D?>(null)
+    private val lutDirty = AtomicBoolean(false)
+    private val pendingEncoderSinkRef = AtomicReference<EncoderSurfaceSink?>(null)
+    private val encoderDirty = AtomicBoolean(false)
+    private val firstFrameNotified = AtomicBoolean(false)
+    private val captureLookSample = AtomicBoolean(false)
+    @Volatile
+    var onFirstFrameListener: (() -> Unit)? = null
+    @Volatile
+    var onLookSampleListener: ((ByteArray, Int, Int) -> Unit)? = null
+    private val lookSampleCopyBuf = ByteArray(SCOPE_WIDTH * SCOPE_HEIGHT * 4)
+    private var activeEncoderSink: EncoderSurfaceSink? = null
+    private var encoderEglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var firstEncoderSensorTsNs: Long = 0L
+    private var lastEncoderPtsNs: Long = 0L
+    private var encodedFrameCounter: Long = 0L
+
+    @Volatile
+    private var nativeCamera: NativeCamera? = null
+
+    private var programId = 0
+    private var rawUniforms: ProgramUniforms? = null
+    private var oesProgramId = 0
+    private var oesUniforms: ProgramUniforms? = null
+    private var rawTexId = 0
+    private var oesTexId = 0
+    private var lutTexId = 0
+    private var lutUploaded = false
+    private var scopeFboId = 0
+    private var scopeColorTexId = 0
+    private var quadVboId = 0
+
+    @Volatile
+    private var externalOesActive = false
+    @Volatile
+    private var externalSurfaceTexture: SurfaceTexture? = null
+    private var externalOesWidth = 1920
+    private var externalOesHeight = 1080
+    private var externalOesSensorOrientDeg = 90
+    private var externalOesHwFps = 120.0
+    private var externalOesTargetFps = 60.0
+    private var lastOesEncoderSrcTsNs = 0L
+    private val oesTexMatrix = FloatArray(16) { idx -> if (idx % 5 == 0) 1f else 0f }
+
+    private var rawTextureStride = 0
+    private var rawTextureHeight = 0
+
+    // Pre-allocated zero-allocation working buffers
+    private var stagingBuffer: ByteBuffer = ByteBuffer.allocateDirect(1024).order(ByteOrder.nativeOrder())
+    private val scopeReadBuffer: ByteBuffer = ByteBuffer.allocateDirect(SCOPE_WIDTH * SCOPE_HEIGHT * 4).order(ByteOrder.nativeOrder())
+    private val frameInts = IntArray(8)
+    private val frameFloats = FloatArray(17)
+    private val frameLongs = LongArray(3)
+    @Volatile
+    private var haveValidFrame = false
+    private var lastFrameSequence = -1L
+
+    private var viewportW = 1
+    private var viewportH = 1
+
+    private var currentLutSize = 0
+    private var currentLutDomainMin = floatArrayOf(0f, 0f, 0f)
+    private var currentLutDomainMax = floatArrayOf(1f, 1f, 1f)
+
+    fun hasValidFrame(): Boolean = haveValidFrame
+
+    fun setNativeCamera(camera: NativeCamera?) {
+        nativeCamera = camera
+        haveValidFrame = false
+        lastFrameSequence = -1L
+        firstFrameNotified.set(false)
+    }
+
+    fun enableExternalOesSource(
+        width: Int,
+        height: Int,
+        sensorOrientDeg: Int,
+        hwFps: Double,
+        targetFps: Double,
+        glView: GLSurfaceView?,
+        onSurfaceReady: (SurfaceTexture) -> Unit
+    ) {
+        externalOesWidth = width.coerceAtLeast(16)
+        externalOesHeight = height.coerceAtLeast(16)
+        externalOesSensorOrientDeg = sensorOrientDeg
+        externalOesHwFps = hwFps.coerceAtLeast(30.0)
+        externalOesTargetFps = targetFps.coerceAtLeast(24.0)
+        lastOesEncoderSrcTsNs = 0L
+        haveValidFrame = false
+        firstFrameNotified.set(false)
+        glView?.queueEvent {
+            runCatching { externalSurfaceTexture?.release() }
+            val st = SurfaceTexture(oesTexId).apply {
+                setDefaultBufferSize(externalOesWidth, externalOesHeight)
+                setOnFrameAvailableListener { glView.requestRender() }
+            }
+            externalSurfaceTexture = st
+            externalOesActive = true
+            frameInts[0] = externalOesWidth
+            frameInts[1] = externalOesHeight
+            frameInts[5] = externalOesSensorOrientDeg
+            onSurfaceReady(st)
+        }
+        glView?.requestRender()
+    }
+
+    fun disableExternalOesSource(glView: GLSurfaceView?) {
+        externalOesActive = false
+        lastOesEncoderSrcTsNs = 0L
+        haveValidFrame = false
+        firstFrameNotified.set(false)
+        val old = externalSurfaceTexture
+        externalSurfaceTexture = null
+        if (glView != null) {
+            glView.queueEvent {
+                runCatching { old?.setOnFrameAvailableListener(null) }
+                runCatching { old?.release() }
+            }
+        } else {
+            runCatching { old?.release() }
+        }
+    }
+
+    fun requestLookPreviewSample() {
+        captureLookSample.set(true)
+    }
+
+    fun updateMonitoringConfig(config: GlMonitoringConfig) {
+        configRef.set(config)
+    }
+
+    fun setCubeLut(lut: CubeLut3D?) {
+        pendingLutRef.set(lut)
+        lutDirty.set(true)
+    }
+
+    fun computeEffectiveRotationDeg(isFakeCamera: Boolean, displayRotationDeg: Int): Int {
+        if (isFakeCamera) return 0
+        val sensorRot = if (externalOesActive) externalOesSensorOrientDeg else frameInts[5]
+        return ((sensorRot - displayRotationDeg) % 360 + 360) % 360
+    }
+
+    fun attachEncoderSink(sink: EncoderSurfaceSink, glView: GLSurfaceView?) {
+        pendingEncoderSinkRef.set(sink)
+        encoderDirty.set(true)
+        glView?.requestRender()
+    }
+
+    fun detachEncoderSink(glView: GLSurfaceView?) {
+        pendingEncoderSinkRef.set(null)
+        encoderDirty.set(true)
+        if (glView == null) {
+            return
+        }
+        val latch = CountDownLatch(1)
+        glView.queueEvent {
+            destroyEncoderEglSurface()
+            activeEncoderSink = null
+            encoderDirty.set(false)
+            latch.countDown()
+        }
+        runCatching { latch.await(500L, TimeUnit.MILLISECONDS) }
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        programId = compileProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        rawUniforms = if (programId != 0) ProgramUniforms(programId) else null
+        oesProgramId = compileProgram(VERTEX_SHADER, OES_FRAGMENT_SHADER)
+        oesUniforms = if (oesProgramId != 0) ProgramUniforms(oesProgramId) else null
+        initQuadVbo()
+        initTexturesAndScopeFbo()
+        // EGL context recreation creates unallocated 0x0 textures; force fresh glTexImage2D / LUT upload.
+        rawTextureStride = 0
+        rawTextureHeight = 0
+        lutUploaded = false
+        haveValidFrame = false
+        lastFrameSequence = -1L
+        lastOesEncoderSrcTsNs = 0L
+        firstFrameNotified.set(false)
+        if (pendingLutRef.get() != null) {
+            lutDirty.set(true)
+        }
+        if (pendingEncoderSinkRef.get() != null) {
+            encoderDirty.set(true)
+        }
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewportW = width.coerceAtLeast(1)
+        viewportH = height.coerceAtLeast(1)
+        GLES30.glViewport(0, 0, viewportW, viewportH)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val useOes = externalOesActive && oesProgramId != 0 && oesUniforms != null
+        val activeProgram = if (useOes) oesProgramId else programId
+        val activeUniforms = if (useOes) oesUniforms else rawUniforms
+        if (activeProgram == 0 || activeUniforms == null) {
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            return
+        }
+
+        var newFrameArrived = false
+        var frameTsNs = 0L
+        if (useOes) {
+            val st = externalSurfaceTexture
+            if (st != null) {
+                runCatching {
+                    st.updateTexImage()
+                    st.getTransformMatrix(oesTexMatrix)
+                    frameTsNs = st.timestamp
+                    frameInts[0] = externalOesWidth
+                    frameInts[1] = externalOesHeight
+                    frameInts[5] = externalOesSensorOrientDeg
+                    haveValidFrame = true
+                    newFrameArrived = true
+                }
+            }
+        } else {
+            val cam = nativeCamera
+            if (cam != null) {
+                var acquired = cam.acquireLatestRawFrame(stagingBuffer, frameInts, frameFloats, frameLongs, true)
+                val neededBytes = frameInts[7]
+                if (!acquired && neededBytes > stagingBuffer.capacity()) {
+                    stagingBuffer = ByteBuffer.allocateDirect(neededBytes + 4096).order(ByteOrder.nativeOrder())
+                    acquired = cam.acquireLatestRawFrame(stagingBuffer, frameInts, frameFloats, frameLongs, false)
+                }
+                if (acquired && frameLongs[2] != lastFrameSequence) {
+                    lastFrameSequence = frameLongs[2]
+                    frameTsNs = frameLongs[0]
+                    uploadRawTexture()
+                    haveValidFrame = true
+                    newFrameArrived = true
+                }
+            }
+        }
+
+        if (lutDirty.getAndSet(false)) {
+            uploadLutTexture(pendingLutRef.get())
+        }
+        if (encoderDirty.getAndSet(false)) {
+            syncEncoderEglSurface(pendingEncoderSinkRef.get())
+        }
+
+        if (!haveValidFrame) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, viewportW, viewportH)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            return
+        }
+
+        val cfg = configRef.get()
+        val effectiveRot = computeEffectiveRotationDeg(cfg.isFakeCamera, cfg.displayRotationDeg)
+
+        GLES30.glUseProgram(activeProgram)
+        bindCommonUniforms(activeUniforms, cfg, effectiveRot, useOes)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        if (useOes) {
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        } else {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+        }
+        GLES30.glUniform1i(activeUniforms.uSourceTexLoc, 0)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glUniform1i(activeUniforms.uLutTexLoc, 1)
+
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+
+        val burnActiveCrop = if (cfg.burnCropIntoExport && cfg.cropPreset != CropPreset.FULL) 1 else 0
+
+        // Pass 1: Scope FBO downsample (clean graded signal without zoom/overlays; crops with active sensor crop)
+        val wantLookSample = captureLookSample.getAndSet(false)
+        if (cfg.histogramEnabled || cfg.waveformEnabled || wantLookSample) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scopeFboId)
+            GLES30.glViewport(0, 0, SCOPE_WIDTH, SCOPE_HEIGHT)
+            GLES30.glUniform1i(activeUniforms.uScopeModeLoc, 1)
+            GLES30.glUniform1i(activeUniforms.uBurnCropLoc, burnActiveCrop)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+            scopeReadBuffer.rewind()
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
+            GLES30.glReadPixels(0, 0, SCOPE_WIDTH, SCOPE_HEIGHT, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, scopeReadBuffer)
+            if (cfg.histogramEnabled || cfg.waveformEnabled) {
+                scopeCallback(scopeReadBuffer, SCOPE_WIDTH, SCOPE_HEIGHT)
+            }
+            if (wantLookSample) {
+                scopeReadBuffer.rewind()
+                scopeReadBuffer.get(lookSampleCopyBuf, 0, lookSampleCopyBuf.size)
+                scopeReadBuffer.rewind()
+                onLookSampleListener?.invoke(lookSampleCopyBuf, SCOPE_WIDTH, SCOPE_HEIGHT)
+            }
+        }
+
+        // Pass 2: Full display screen render with guides/zebras/peaking/false colour/zoom and WYSIWYG crop
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, viewportW, viewportH)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glUniform1i(activeUniforms.uScopeModeLoc, 0)
+        GLES30.glUniform1i(activeUniforms.uBurnCropLoc, burnActiveCrop)
+        GLES30.glUniform1f(activeUniforms.uViewportAspectLoc, viewportW.toFloat() / viewportH.toFloat())
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        if (!firstFrameNotified.getAndSet(true)) {
+            onFirstFrameListener?.invoke()
+        }
+
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+
+        if (newFrameArrived) {
+            var shouldEncode = true
+            val sink = activeEncoderSink
+            if (useOes && sink != null && frameTsNs > 0L) {
+                val minGapNs = (0.85 * 1_000_000_000.0 / sink.targetFps.coerceAtLeast(1.0)).toLong()
+                if (lastOesEncoderSrcTsNs != 0L && (frameTsNs - lastOesEncoderSrcTsNs) < minGapNs) {
+                    shouldEncode = false
+                } else {
+                    lastOesEncoderSrcTsNs = frameTsNs
+                }
+            }
+            if (shouldEncode) {
+                renderActiveEncoderFrameIfReady(cfg, effectiveRot, frameTsNs, useOes)
+            }
+        }
+    }
+
+    private fun queryCurrentEgl14Config(display: EGLDisplay, ctx: EGLContext): Egl14Config? {
+        val configId = IntArray(1)
+        if (!EGL14.eglQueryContext(display, ctx, EGL14.EGL_CONFIG_ID, configId, 0)) return null
+        val num = IntArray(1)
+        val configs = arrayOfNulls<Egl14Config>(1)
+        val attrs = intArrayOf(EGL14.EGL_CONFIG_ID, configId[0], EGL14.EGL_NONE)
+        return if (EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, num, 0) && num[0] > 0) {
+            configs[0]
+        } else null
+    }
+
+    private fun destroyEncoderEglSurface() {
+        if (encoderEglSurface != EGL14.EGL_NO_SURFACE && encoderEglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglDestroySurface(encoderEglDisplay, encoderEglSurface)
+        }
+        encoderEglSurface = EGL14.EGL_NO_SURFACE
+        encoderEglDisplay = EGL14.EGL_NO_DISPLAY
+        firstEncoderSensorTsNs = 0L
+        lastEncoderPtsNs = 0L
+        encodedFrameCounter = 0L
+    }
+
+    private fun syncEncoderEglSurface(sink: EncoderSurfaceSink?) {
+        destroyEncoderEglSurface()
+        activeEncoderSink = sink
+        if (sink == null) return
+        val display = EGL14.eglGetCurrentDisplay()
+        val ctx = EGL14.eglGetCurrentContext()
+        if (display == EGL14.EGL_NO_DISPLAY || ctx == EGL14.EGL_NO_CONTEXT) {
+            ErebusLogger.w(TAG, "Cannot create encoder EGLSurface: no current EGL context")
+            return
+        }
+        // Must match the current EGLContext's EGLConfig so eglMakeCurrent succeeds without EGL_BAD_MATCH
+        val cfg = queryCurrentEgl14Config(display, ctx)
+        if (cfg == null) {
+            ErebusLogger.w(TAG, "Cannot find matching EGLConfig for encoder surface")
+            return
+        }
+        val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+        val eglSurf = EGL14.eglCreateWindowSurface(display, cfg, sink.surface, surfaceAttribs, 0)
+        if (eglSurf == null || eglSurf == EGL14.EGL_NO_SURFACE) {
+            ErebusLogger.w(TAG, "eglCreateWindowSurface failed err=0x${Integer.toHexString(EGL14.eglGetError())}")
+            return
+        }
+        encoderEglDisplay = display
+        encoderEglSurface = eglSurf
+        firstEncoderSensorTsNs = 0L
+        lastEncoderPtsNs = 0L
+        encodedFrameCounter = 0L
+        ErebusLogger.i(TAG, "Encoder EGLSurface ready (${sink.width}x${sink.height} bitDepth=${sink.bitDepth})")
+    }
+
+    private fun renderActiveEncoderFrameIfReady(cfg: GlMonitoringConfig, effectiveRot: Int, sensorTsNs: Long, useOes: Boolean) {
+        val sink = activeEncoderSink ?: return
+        val surf = encoderEglSurface
+        val display = encoderEglDisplay
+        if (surf == EGL14.EGL_NO_SURFACE || display == EGL14.EGL_NO_DISPLAY) return
+        val encProgram = if (useOes) oesProgramId else programId
+        val encUniforms = (if (useOes) oesUniforms else rawUniforms) ?: return
+        if (encProgram == 0) return
+
+        val origDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val origRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        val origCtx = EGL14.eglGetCurrentContext()
+        if (!EGL14.eglMakeCurrent(display, surf, surf, origCtx)) {
+            ErebusLogger.w(TAG, "eglMakeCurrent(encoder) failed err=0x${Integer.toHexString(EGL14.eglGetError())}")
+            return
+        }
+
+        try {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, sink.width, sink.height)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+            GLES30.glUseProgram(encProgram)
+            val encodeCfg = cfg.copy(
+                monitorAsRec709 = false,
+                lutEnabled = false,
+                falseColourEnabled = false,
+                zebraThresholdPct = 0,
+                focusPeakingLevel = 0,
+                histogramEnabled = false,
+                waveformEnabled = false,
+                magnifyEnabled = false
+            )
+            bindCommonUniforms(encUniforms, encodeCfg, effectiveRot, useOes)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            if (useOes) {
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+            } else {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+            }
+            GLES30.glUniform1i(encUniforms.uSourceTexLoc, 0)
+            GLES30.glUniform1i(encUniforms.uScopeModeLoc, 0)
+            val burnEncoderCrop = cfg.burnCropIntoExport && cfg.cropPreset != CropPreset.FULL
+            GLES30.glUniform1i(encUniforms.uBurnCropLoc, if (burnEncoderCrop) 1 else 0)
+            GLES30.glUniform1f(encUniforms.uViewportAspectLoc, sink.width.toFloat() / sink.height.coerceAtLeast(1).toFloat())
+
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+            GLES30.glEnableVertexAttribArray(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+            GLES30.glEnableVertexAttribArray(1)
+            GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glDisableVertexAttribArray(0)
+            GLES30.glDisableVertexAttribArray(1)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+
+            val safeTs = if (sensorTsNs > 0L) sensorTsNs else System.nanoTime()
+            if (firstEncoderSensorTsNs == 0L) {
+                firstEncoderSensorTsNs = safeTs
+            }
+            val periodNs = (1_000_000_000.0 / sink.targetFps.coerceAtLeast(1.0)).toLong()
+            val relNs = (safeTs - firstEncoderSensorTsNs).coerceAtLeast(encodedFrameCounter * periodNs)
+            val ptsNs = (sink.startMonoNs + relNs).coerceAtLeast(lastEncoderPtsNs + 1_000_000L)
+            lastEncoderPtsNs = ptsNs
+
+            EGLExt.eglPresentationTimeANDROID(display, surf, ptsNs)
+            EGL14.eglSwapBuffers(display, surf)
+
+            encodedFrameCounter += 1L
+            sink.onFrameEncoded(encodedFrameCounter)
+        } finally {
+            EGL14.eglMakeCurrent(display, origDraw, origRead, origCtx)
+        }
+    }
+
+    private fun uploadRawTexture() {
+        val w = frameInts[0]
+        val h = frameInts[1]
+        val stride = frameInts[2]
+        val validBytes = frameInts[7]
+        if (w <= 0 || h <= 0 || stride <= 0 || validBytes < stride * h) return
+
+        stagingBuffer.position(0)
+        stagingBuffer.limit(stride * h)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+
+        if (stride != rawTextureStride || h != rawTextureHeight) {
+            rawTextureStride = stride
+            rawTextureHeight = h
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8UI,
+                stride, h, 0,
+                GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_BYTE, stagingBuffer
+            )
+        } else {
+            GLES30.glTexSubImage2D(
+                GLES30.GL_TEXTURE_2D, 0, 0, 0,
+                stride, h,
+                GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_BYTE, stagingBuffer
+            )
+        }
+    }
+
+    private fun uploadLutTexture(lut: CubeLut3D?) {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        if (lut == null) {
+            lutUploaded = false
+            currentLutSize = 0
+            return
+        }
+        val rgbBytes = lut.toRgb8Bytes()
+        val buf = ByteBuffer.allocateDirect(rgbBytes.size).order(ByteOrder.nativeOrder())
+        buf.put(rgbBytes)
+        buf.position(0)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8,
+            lut.size, lut.size, lut.size, 0,
+            GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, buf
+        )
+        currentLutSize = lut.size
+        currentLutDomainMin = lut.domainMin.copyOf()
+        currentLutDomainMax = lut.domainMax.copyOf()
+        lutUploaded = true
+    }
+
+    private fun bindCommonUniforms(u: ProgramUniforms, cfg: GlMonitoringConfig, effectiveRot: Int, useOes: Boolean) {
+        GLES30.glUniform2i(u.uImageSizeLoc, frameInts[0], frameInts[1])
+        GLES30.glUniform1i(u.uRowStrideLoc, frameInts[2])
+        GLES30.glUniform1i(u.uPixelFormatLoc, frameInts[3])
+        GLES30.glUniform1i(u.uCfaPatternLoc, frameInts[4])
+        GLES30.glUniform1i(u.uRotationDegLoc, effectiveRot)
+
+        GLES30.glUniform4f(u.uBlackLevelLoc, frameFloats[0], frameFloats[1], frameFloats[2], frameFloats[3])
+        GLES30.glUniform1f(u.uWhiteLevelLoc, frameFloats[4])
+
+        val wbR = if (cfg.manualWb) cfg.manualWbGains[0] else (frameFloats[6] / frameFloats[5].coerceAtLeast(1e-4f))
+        val wbG = if (cfg.manualWb) cfg.manualWbGains[1] else 1.0f
+        val wbB = if (cfg.manualWb) cfg.manualWbGains[2] else (frameFloats[6] / frameFloats[7].coerceAtLeast(1e-4f))
+        GLES30.glUniform3f(u.uWbGainsLoc, wbR, wbG, wbB)
+
+        if (useOes) {
+            if (u.uOesTexMatrixLoc >= 0) GLES30.glUniformMatrix4fv(u.uOesTexMatrixLoc, 1, false, oesTexMatrix, 0)
+            if (u.uOesWbDeltaLoc >= 0) {
+                val dr = if (cfg.manualWb) cfg.oesManualWbDelta[0] else 1f
+                val dg = if (cfg.manualWb) cfg.oesManualWbDelta[1] else 1f
+                val db = if (cfg.manualWb) cfg.oesManualWbDelta[2] else 1f
+                GLES30.glUniform3f(u.uOesWbDeltaLoc, dr, dg, db)
+            }
+        } else {
+            // Note: GLSL mat3 is column-major, row-major float[9] -> transpose = true
+            GLES30.glUniformMatrix3fv(u.uCamToSrgbLoc, 1, true, frameFloats, 8)
+        }
+        val curve = cfg.previewCurve
+        val recToTgt = cfg.customRec709ToTarget ?: LogProfileMath.rec709ToTargetMatrix(curve)
+        GLES30.glUniformMatrix3fv(u.uRec709ToTargetLoc, 1, true, recToTgt, 0)
+        GLES30.glUniformMatrix3fv(u.uTargetToRec709Loc, 1, true, LogProfileMath.targetToRec709Matrix(curve), 0)
+        GLES30.glUniform1i(u.uCurveModeLoc, curve.id)
+        GLES30.glUniform1i(u.uMonitorRec709Loc, if (cfg.monitorAsRec709) 1 else 0)
+        GLES30.glUniform1i(u.uLutEnabledLoc, if (cfg.lutEnabled && lutUploaded) 1 else 0)
+        GLES30.glUniform1i(u.uLutSizeLoc, currentLutSize)
+        GLES30.glUniform3f(u.uLutDomainMinLoc, currentLutDomainMin[0], currentLutDomainMin[1], currentLutDomainMin[2])
+        GLES30.glUniform3f(u.uLutDomainMaxLoc, currentLutDomainMax[0], currentLutDomainMax[1], currentLutDomainMax[2])
+
+        GLES30.glUniform1i(u.uFalseColourLoc, if (cfg.falseColourEnabled) 1 else 0)
+        GLES30.glUniform1f(u.uZebraThresholdLoc, cfg.zebraThresholdPct.toFloat())
+        GLES30.glUniform1i(u.uPeakingLevelLoc, cfg.focusPeakingLevel)
+        GLES30.glUniform1f(u.uMagnifyScaleLoc, if (cfg.magnifyEnabled) 4.0f else 1.0f)
+        GLES30.glUniform2f(u.uFocusPivotLoc, cfg.focusPivotX, cfg.focusPivotY)
+        GLES30.glUniform4f(
+            u.uCropBoundsLoc,
+            cfg.cropNormRect.left,
+            cfg.cropNormRect.top,
+            cfg.cropNormRect.right,
+            cfg.cropNormRect.bottom
+        )
+        GLES30.glUniform1f(u.uColorChromaLoc, cfg.colorChroma)
+        GLES30.glUniform1f(u.uColorShadowLoc, cfg.colorShadow)
+    }
+
+    private fun initQuadVbo() {
+        val ids = IntArray(1)
+        GLES30.glGenBuffers(1, ids, 0)
+        quadVboId = ids[0]
+        val vboBuf: FloatBuffer = ByteBuffer.allocateDirect(FULLSCREEN_QUAD.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(FULLSCREEN_QUAD)
+                position(0)
+            }
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, FULLSCREEN_QUAD.size * 4, vboBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
+    private fun initTexturesAndScopeFbo() {
+        val texIds = IntArray(4)
+        GLES30.glGenTextures(4, texIds, 0)
+        rawTexId = texIds[0]
+        lutTexId = texIds[1]
+        scopeColorTexId = texIds[2]
+        oesTexId = texIds[3]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, scopeColorTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            SCOPE_WIDTH, SCOPE_HEIGHT, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+
+        val fbos = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        scopeFboId = fbos[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scopeFboId)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, scopeColorTexId, 0
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun compileProgram(vsSrc: String, fsSrc: String): Int =
+        compileProgramShared(vsSrc, fsSrc)
+}

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#111111</color>
+    <color name="colorPrimaryDark">#000000</color>
+    <color name="colorAccent">#E5A00D</color>
+
+    <color name="background">#000000</color>
+    <color name="background_alternate">#000000</color>
+
+    <color name="textColorPrimary">#E6E6E6</color>
+    <color name="textColorSecondary">#8A8A8A</color>
+    <color name="textColor">#E6E6E6</color>
+
+    <color name="black">#000000</color>
+    <color name="red">#D92626</color>
+    <color name="black_transparent">#B3000000</color>
+    <color name="white">#E6E6E6</color>
+    <color name="silver">#8A8A8A</color>
+    <color name="gray">#8A8A8A</color>
+
+    <color name="focus_circle">#40FFFFFF</color>
+
+    <color name="cancelAction">#D92626</color>
+    <color name="acceptAction">#1A1A1A</color>
+
+    <color name="headerColor">#111111</color>
+
+    <color name="clipHigh">#E5A00D</color>
+    <color name="clipLow">#8A8A8A</color>
+
+    <color name="focusLocked">#E6E6E6</color>
+    <color name="focusUserLocked">#E5A00D</color>
+</resources>

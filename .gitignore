@@ -1,0 +1,5 @@
+tmp
+release
+tmp_host_test_out
+**/.kotlin/
+.vscode/

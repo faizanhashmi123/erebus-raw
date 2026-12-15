@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="#00000000" />
+            <stroke
+                android:width="3.5dp"
+                android:color="@color/erebus_text_primary" />
+        </shape>
+    </item>
+    <item
+        android:bottom="23dp"
+        android:left="23dp"
+        android:right="23dp"
+        android:top="23dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="7dp" />
+            <solid android:color="@color/erebus_red" />
+        </shape>
+    </item>
+</layer-list>

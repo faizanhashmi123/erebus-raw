@@ -1,0 +1,34 @@
+EREBUS RAW - BUNDLED REFERENCE PHOTOS SOURCE & LICENSE
+========================================================
+
+The reference photographs in this directory are bundled exclusively for generating
+on-device 3D LUT / Log Profile Look card previews in Erebus RAW.
+
+Files:
+1. ref_fruit_oranges.jpg
+   Subject: Natural daylight still life of fresh oranges, sliced citrus,
+            green leaves, ceramic bowl, and neutral wood table
+            (colour & hue separation test image).
+   Source:  Created by Erebus RAW Contributors (synthesized original studio
+            reference image, December 2026).
+   License: CC0 1.0 Universal (Public Domain Dedication)
+            https://creativecommons.org/publicdomain/zero/1.0/
+
+2. ref_skin_portrait.jpg
+   Subject: Natural golden-hour outdoor portrait with neutral gray shirt
+            and green foliage background (skin-tone reproduction test image).
+   Source:  Created by Erebus RAW Contributors (synthesized original reference
+            image, December 2026).
+   License: CC0 1.0 Universal (Public Domain Dedication)
+            https://creativecommons.org/publicdomain/zero/1.0/
+
+3. ref_sky_shadows.jpg
+   Subject: Architectural landscape with deep shadowed stone archway, sunlit
+            stone wall, blue sky, and bright white cumulus clouds
+            (highlight rolloff & deep shadow separation test image).
+   Source:  Created by Erebus RAW Contributors (synthesized original reference
+            image, December 2026).
+   License: CC0 1.0 Universal (Public Domain Dedication)
+            https://creativecommons.org/publicdomain/zero/1.0/
+
+No third-party trademarks, stock watermarks, or restrictive licences apply.
