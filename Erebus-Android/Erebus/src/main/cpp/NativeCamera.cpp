@@ -1909,6 +1909,101 @@ JNIEXPORT jlong JNICALL Java_com_erebus_raw_camera_NativeCamera_CaptureBurstSnap
 }
 
 extern "C"
+JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_SetZslRingCapacity(
+        JNIEnv *env, jobject thiz, jint capacity)
+{
+    if (auto consumer = activeImageConsumer()) {
+        consumer->setZslRingCapacity(capacity);
+    }
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_ClearZslRing(
+        JNIEnv *env, jobject thiz)
+{
+    if (auto consumer = activeImageConsumer()) {
+        consumer->clearZslRing();
+    }
+}
+
+extern "C"
+JNIEXPORT jlong JNICALL Java_com_erebus_raw_camera_NativeCamera_GrabZslBurstSnapshot(
+        JNIEnv *env, jobject thiz, jint maxFrames, jint maxAgeMs)
+{
+    std::shared_ptr<motioncam::RawImageConsumer> consumer = activeImageConsumer();
+    std::shared_ptr<motioncam::CameraDescription> desc = activeCameraDescription();
+    if (!consumer || !desc || maxFrames <= 0) return 0L;
+
+    auto frames = consumer->grabZslBurstFrames(maxFrames, maxAgeMs);
+    if (frames.empty()) return 0L;
+
+    int64_t tMin = frames[0]->metadata.timestampNs;
+    int64_t tMax = frames[0]->metadata.timestampNs;
+    for (const auto& f : frames) {
+        if (f) {
+            tMin = std::min(tMin, f->metadata.timestampNs);
+            tMax = std::max(tMax, f->metadata.timestampNs);
+        }
+    }
+    const double spanMs = static_cast<double>(tMax - tMin) / 1.0e6;
+    const double fps = (frames.size() > 1 && tMax > tMin)
+            ? (static_cast<double>(frames.size() - 1) * 1.0e9 / static_cast<double>(tMax - tMin))
+            : 0.0;
+
+    auto snap = std::make_shared<BurstSnapshotData>();
+    snap->frames = std::move(frames);
+    snap->cameraMetadata = desc->metadata;
+    snap->burstWallMs = 1.0;
+    snap->sensorSpanMs = spanMs;
+    snap->burstFps = fps;
+
+    const jlong handle = gNextBurstHandle.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lock(gBurstSnapshotMutex);
+        gBurstSnapshots[handle] = snap;
+    }
+    return handle;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_HasBurstClippedHighlights(
+        JNIEnv *env, jclass clazz, jlong handle)
+{
+    std::shared_ptr<BurstSnapshotData> snap;
+    {
+        std::lock_guard<std::mutex> lock(gBurstSnapshotMutex);
+        auto it = gBurstSnapshots.find(handle);
+        if (it != gBurstSnapshots.end()) snap = it->second;
+    }
+    if (!snap || snap->frames.empty()) return JNI_FALSE;
+    const auto& ref = snap->frames.back();
+    if (!ref || ref->width < 32 || ref->height < 32 || !ref->data) return JNI_FALSE;
+
+    std::vector<uint16_t> bayer;
+    motioncam::FakeCameraSource::unpackBayerToU16(*ref, bayer);
+    if (bayer.size() < static_cast<size_t>(ref->width) * static_cast<size_t>(ref->height)) return JNI_FALSE;
+
+    const int whiteLevel = snap->cameraMetadata.getWhiteLevel(ref->metadata);
+    const auto& blVec = snap->cameraMetadata.getBlackLevel(ref->metadata);
+    const float bl0 = blVec.empty() ? 0.0f : blVec[0];
+    const float clipThresh = bl0 + 0.93f * std::max(1.0f, static_cast<float>(whiteLevel) - bl0);
+
+    size_t sampled = 0;
+    size_t clipped = 0;
+    const int stepY = std::max(4, ref->height / 48);
+    const int stepX = std::max(4, ref->width / 64);
+    for (int y = 0; y < ref->height; y += stepY) {
+        const uint16_t* row = bayer.data() + static_cast<size_t>(y) * static_cast<size_t>(ref->width);
+        for (int x = 0; x < ref->width; x += stepX) {
+            ++sampled;
+            if (static_cast<float>(row[x]) >= clipThresh) ++clipped;
+        }
+    }
+    return (sampled > 0 && (static_cast<double>(clipped) / static_cast<double>(sampled)) >= 0.004)
+            ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C"
 JNIEXPORT jint JNICALL Java_com_erebus_raw_camera_NativeCamera_GetBurstSnapshotFrameCount(
         JNIEnv *env,
         jclass clazz,

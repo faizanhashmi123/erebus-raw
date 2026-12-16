@@ -700,15 +700,16 @@ namespace motioncam {
                 evList.emplace_back(ev, i);
             }
             std::sort(evList.begin(), evList.end());
-            const double medianEv = evList[evList.size() / 2].first;
+            // Shasta anchor selection: prefer base/short exposure tier over slow blurred long frames
+            const double anchorEv = evList[(evList.size() * 2) / 5].first;
             for (const auto& kv : evList) {
-                if (std::abs(kv.first - medianEv) <= medianEv * 0.25 && sharps[kv.second] > bestSharp) {
+                if (std::abs(kv.first - anchorEv) <= anchorEv * 0.25 && sharps[kv.second] > bestSharp) {
                     bestSharp = sharps[kv.second];
                     refIdx = kv.second;
                 }
             }
             if (bestSharp < 0.0 && !evList.empty()) {
-                refIdx = evList[evList.size() / 2].second;
+                refIdx = evList[(evList.size() * 2) / 5].second;
             }
         } else {
             for (int i = 0; i < numFrames; ++i) {
@@ -1302,6 +1303,21 @@ namespace motioncam {
                             }
 
                             const float val = valRaw * fEvGain;
+                            if (cfg.hdrBracket && !isRef) {
+                                // Shasta per-pixel spatial deghosting (exact same CFA channel at aligned reference coordinate)
+                                const int rIx = std::max(0, std::min(rawW - 2, (static_cast<int>(std::llround(static_cast<float>(ix) - dx)) & ~1))) + oddX;
+                                const int rIy = std::max(0, std::min(rawH - 2, (static_cast<int>(std::llround(static_cast<float>(iy) - dy)) & ~1))) + oddY;
+                                const float refV = refNorm[static_cast<size_t>(rIy) * rawW + rIx];
+                                if (refV < 0.85f && valRaw < 0.90f) {
+                                    const float diff = std::abs(val - refV);
+                                    const float tol = 0.08f + 0.35f * std::min(refV, val);
+                                    if (diff > tol) {
+                                        const float over = (diff - tol) / tol;
+                                        expW *= clampf(std::exp(-over * over * 2.5f), 0.0f, 1.0f);
+                                        if (expW <= 1e-4f) continue;
+                                    }
+                                }
+                            }
                             const int chan = oddX ? chanOdd : chanEven;
                             const float targetX = (static_cast<float>(ix) - dx) * scaleF;
                             const int cx0 = std::max(0, static_cast<int>(std::floor(targetX - splatRadiusOut)));

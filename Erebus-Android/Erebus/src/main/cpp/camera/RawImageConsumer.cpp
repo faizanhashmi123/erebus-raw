@@ -113,6 +113,12 @@ namespace motioncam {
             }
         }
 
+        {
+            std::lock_guard<std::mutex> zslLock(mZslMutex);
+            mZslMaxFrames.store(0);
+            mZslRing.clear();
+        }
+
         LOGD("Raw image consumer has stopped");
     }
 
@@ -239,6 +245,76 @@ namespace motioncam {
             return fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready ? fut.get() : nullptr;
         }
         return fut.get();
+    }
+
+    void RawImageConsumer::setZslRingCapacity(int maxFrames) {
+        const int clamped = std::max(0, std::min(16, maxFrames));
+        mZslMaxFrames.store(clamped);
+        std::lock_guard<std::mutex> zslLock(mZslMutex);
+        if (clamped == 0) {
+            mZslRing.clear();
+        } else {
+            while (static_cast<int>(mZslRing.size()) > clamped) {
+                mZslRing.pop_front();
+            }
+        }
+    }
+
+    void RawImageConsumer::clearZslRing() {
+        using namespace std::chrono;
+        const int64_t nowMonoMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        std::lock_guard<std::mutex> zslLock(mZslMutex);
+        mZslMinMonoMs = nowMonoMs;
+        mZslRing.clear();
+    }
+
+    std::vector<std::shared_ptr<RawImageBuffer>> RawImageConsumer::grabZslBurstFrames(int maxFrames, int maxAgeMs) {
+        using namespace std::chrono;
+        std::vector<std::shared_ptr<RawImageBuffer>> out;
+        if (!mRunning || maxFrames <= 0) {
+            return out;
+        }
+        const int64_t nowMonoMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        const int64_t minMonoMs = (maxAgeMs > 0) ? (nowMonoMs - static_cast<int64_t>(maxAgeMs)) : 0;
+
+        std::lock_guard<std::mutex> zslLock(mZslMutex);
+        if (mZslRing.empty()) return out;
+
+        const auto& newest = mZslRing.back().frame;
+        if (!newest || newest->width <= 0 || newest->height <= 0) return out;
+        const int refW = newest->width;
+        const int refH = newest->height;
+        const PixelFormat refFmt = newest->pixelFormat;
+        const int64_t refExpNs = newest->metadata.exposureTime;
+        const int refIso = newest->metadata.iso;
+
+        std::deque<ZslRingEntry> remaining;
+        std::vector<std::shared_ptr<RawImageBuffer>> pickedRev;
+        pickedRev.reserve(static_cast<size_t>(std::min<size_t>(maxFrames, mZslRing.size())));
+
+        while (!mZslRing.empty()) {
+            auto entry = std::move(mZslRing.back());
+            mZslRing.pop_back();
+            auto& f = entry.frame;
+            const bool expConsistent = (refExpNs <= 0 || f->metadata.exposureTime <= 0) ||
+                (std::abs(static_cast<double>(f->metadata.exposureTime) * std::max(1, f->metadata.iso) -
+                          static_cast<double>(refExpNs) * std::max(1, refIso)) <=
+                 0.35 * static_cast<double>(refExpNs) * std::max(1, refIso));
+            if (static_cast<int>(pickedRev.size()) < maxFrames &&
+                f && f->data && f->data->len() > 0 &&
+                f->width == refW && f->height == refH && f->pixelFormat == refFmt &&
+                f->metadata.timestampNs > 0 &&
+                expConsistent &&
+                entry.arrivalMonoMs >= std::max(minMonoMs, mZslMinMonoMs))
+            {
+                pickedRev.push_back(std::move(f));
+            } else if (f) {
+                remaining.push_front(std::move(entry));
+            }
+        }
+        mZslRing = std::move(remaining);
+        out.assign(pickedRev.rbegin(), pickedRev.rend());
+        return out;
     }
 
     void RawImageConsumer::injectFakeBuffer(const std::shared_ptr<RawImageBuffer>& buffer) {
@@ -622,6 +698,56 @@ namespace motioncam {
             bool expected = false;
             if (photoReq->fulfilled.compare_exchange_strong(expected, true)) {
                 photoReq->promise.set_value(cloneRawFrame(buffer));
+            }
+        }
+
+        // Shasta ZSL ring buffer: store latest viewfinder frames in pre-allocated slots (outside camera capture pool)
+        const int zslCap = mZslMaxFrames.load();
+        if (zslCap > 0 &&
+            validPhotoFrame &&
+            buffer->metadata.rawType == RawType::ZSL &&
+            !burstDone)
+        {
+            bool hasActiveBurst = false;
+            {
+                std::lock_guard<std::mutex> reqLock(mPhotoReqMutex);
+                hasActiveBurst = (mBurstRequest != nullptr && !mBurstRequest->fulfilled.load());
+            }
+            if (!hasActiveBurst) {
+                const size_t valid = buffer->data->len();
+                const int64_t nowMonoMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                std::lock_guard<std::mutex> zslLock(mZslMutex);
+                if (nowMonoMs >= mZslMinMonoMs) {
+                    std::shared_ptr<RawImageBuffer> slot;
+                    if (static_cast<int>(mZslRing.size()) >= zslCap) {
+                        slot = std::move(mZslRing.front().frame);
+                        mZslRing.pop_front();
+                    }
+                    if (!slot || !slot->data || slot->data->len() != valid) {
+                        slot = cloneRawFrame(buffer);
+                    } else {
+                        slot->pixelFormat = buffer->pixelFormat;
+                        slot->width = buffer->width;
+                        slot->height = buffer->height;
+                        slot->originalWidth = buffer->originalWidth;
+                        slot->originalHeight = buffer->originalHeight;
+                        slot->isBinned = buffer->isBinned;
+                        slot->rowStride = buffer->rowStride;
+                        slot->isCompressed = false;
+                        slot->compressionType = CompressionType::UNCOMPRESSED;
+                        slot->metadata = buffer->metadata;
+                        const uint8_t* srcPtr = buffer->data->lock(false);
+                        uint8_t* dstPtr = slot->data->lock(true);
+                        if (srcPtr && dstPtr) {
+                            std::memcpy(dstPtr, srcPtr, valid);
+                        }
+                        slot->data->unlock();
+                        buffer->data->unlock();
+                        slot->data->setValidRange(0, valid);
+                    }
+                    mZslRing.push_back(ZslRingEntry{nowMonoMs, std::move(slot)});
+                }
             }
         }
 

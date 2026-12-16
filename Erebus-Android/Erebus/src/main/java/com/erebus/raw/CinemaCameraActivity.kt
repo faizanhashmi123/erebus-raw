@@ -3315,6 +3315,10 @@ class CinemaCameraActivity : AppCompatActivity(),
                 state.burnCropIntoExport && state.cropPreset != CropPreset.FULL
             )
             nativeCamera?.setColorAdjustments(state.colorChroma, state.colorShadow)
+            val wantZslCap = if (state.captureMode == CaptureMode.RAW_PHOTO &&
+                state.photoResolutionMode != PhotoResolutionMode.SINGLE_12MP &&
+                !state.isRecording) 8 else 0
+            nativeCamera?.setZslRingCapacity(wantZslCap)
         }
         updateHighSpeedSessionSettings(state)
     }
@@ -5187,7 +5191,19 @@ class CinemaCameraActivity : AppCompatActivity(),
         renderState()
 
         runInBackground {
-            // Lock AE/ISO/AWB/Focus cleanly across the entire burst without overwriting AE with stale defaults
+            val hdrBracket = uiState.photoHdrBracketEnabled
+            // Phase 2 ZSL: grab recent sharp viewfinder frames FIRST before touching AE/shutter
+            val maxZslGrab = if (hdrBracket) (targetFrames / 2).coerceIn(2, 8) else targetFrames.coerceAtMost(8)
+            val zslHandle = runCatching { cam.grabZslBurstSnapshot(maxZslGrab, 850) }.getOrDefault(0L)
+            val zslCount = NativeCamera.getBurstSnapshotFrameCount(zslHandle)
+            if (zslCount > 0) {
+                postToMainIfAlive {
+                    uiState = uiState.copy(photoBurstCaptureIndex = zslCount, photoBurstCaptureTotal = targetFrames)
+                    photoBurstProgressRing.updateProgress(zslCount, targetFrames)
+                }
+            }
+
+            // Lock AE/ISO/AWB/Focus cleanly across any remaining forward burst frames
             val lockedControls = if (lockAeViaManual) {
                 prevControls.copy(
                     autoExposure = false,
@@ -5223,24 +5239,41 @@ class CinemaCameraActivity : AppCompatActivity(),
                     cam.setAWBLock(true)
                 }
             }
-            Thread.sleep(85L)
 
             val timeoutMs = maxOf(5000, targetFrames * 110 + 3000)
-            val hdrBracket = uiState.photoHdrBracketEnabled
             val burstHandle = if (!hdrBracket) {
-                runCatching {
-                    cam.captureBurstSnapshot(targetFrames, timeoutMs) { captured, total ->
-                        postToMainIfAlive {
-                            uiState = uiState.copy(photoBurstCaptureIndex = captured, photoBurstCaptureTotal = total)
-                            photoBurstProgressRing.updateProgress(captured, total)
+                val remFrames = (targetFrames - zslCount).coerceAtLeast(0)
+                if (remFrames == 0 && zslHandle > 0L) {
+                    zslHandle
+                } else {
+                    Thread.sleep(60L)
+                    val fwdHandle = runCatching {
+                        cam.captureBurstSnapshot(remFrames, timeoutMs) { captured, _ ->
+                            val tot = (zslCount + captured).coerceAtMost(targetFrames)
+                            postToMainIfAlive {
+                                uiState = uiState.copy(photoBurstCaptureIndex = tot, photoBurstCaptureTotal = targetFrames)
+                                photoBurstProgressRing.updateProgress(tot, targetFrames)
+                            }
                         }
+                    }.getOrDefault(0L)
+                    when {
+                        zslHandle > 0L && fwdHandle > 0L ->
+                            NativeCamera.combineBurstSnapshots(longArrayOf(zslHandle, fwdHandle))
+                        fwdHandle > 0L -> fwdHandle
+                        else -> zslHandle
                     }
-                }.getOrDefault(0L)
+                }
             } else {
-                // 3-tier exposure bracket (-3 EV highlights, 0 EV base, +2.5 EV shadows)
-                val darkCount = (targetFrames / 4).coerceAtLeast(2)
-                val brightCount = (targetFrames / 4).coerceAtLeast(2)
-                val baseCount = (targetFrames - darkCount - brightCount).coerceAtLeast(2)
+                // Shasta hybrid bracketing:
+                // - ZSL base frames give highlight-safe zero-wait alignment anchor
+                // - Only capture short -3 EV highlight tier if ZSL base shows clipped highlights (>= 93%)
+                // - Always capture compact +2.5 EV shadow frames for clean backlit faces (per-pixel deghosted in C++)
+                val zslClipped = (zslCount == 0) || NativeCamera.hasBurstClippedHighlights(zslHandle)
+                val darkCount = if (zslClipped) (targetFrames / 4).coerceIn(2, 4) else 0
+                val brightCount = (targetFrames / 4).coerceIn(2, 4)
+                val baseDesired = (targetFrames - darkCount - brightCount).coerceAtLeast(4)
+                val baseForwardNeed = (baseDesired - zslCount).coerceAtLeast(0)
+
                 val anchorExp = if (hasMeteredStats) lockedExp else 20_000_000L.coerceIn(minExp, maxExp)
                 val anchorIso = if (hasMeteredStats) lockedIso else 400.coerceIn(minIso, maxIso)
                 val anchorProd = anchorExp.toDouble() * anchorIso.toDouble()
@@ -5253,13 +5286,15 @@ class CinemaCameraActivity : AppCompatActivity(),
                 val brightExp = (anchorExp * 5L).coerceAtMost(brightExpCap).coerceAtLeast(minExp)
                 val brightIso = kotlin.math.round(targetBrightProd / brightExp.coerceAtLeast(1L).toDouble())
                     .toInt().coerceIn(minIso, maxIso)
-                val tiers = listOf(
-                    Triple(darkCount, darkExp, darkIso),
-                    Triple(baseCount, anchorExp, anchorIso),
-                    Triple(brightCount, brightExp, brightIso)
-                )
-                val subHandles = ArrayList<Long>(3)
-                var capturedOffset = 0
+
+                val tiers = buildList {
+                    if (darkCount > 0) add(Triple(darkCount, darkExp, darkIso))
+                    if (baseForwardNeed > 0) add(Triple(baseForwardNeed, anchorExp, anchorIso))
+                    add(Triple(brightCount, brightExp, brightIso))
+                }
+                val subHandles = ArrayList<Long>(4)
+                if (zslHandle > 0L) subHandles.add(zslHandle)
+                var capturedOffset = zslCount
                 for ((tCount, tExp, tIso) in tiers) {
                     val tierCtrl = lockedControls.copy(autoExposure = false, exposureNs = tExp, iso = tIso)
                     if (uiState.useFakeCamera) {
@@ -5281,8 +5316,15 @@ class CinemaCameraActivity : AppCompatActivity(),
                     if (h > 0L) subHandles.add(h)
                     capturedOffset += tCount
                 }
+                ErebusLogger.i(
+                    TAG,
+                    "Shasta HDR burst: zslBase=$zslCount, clipped=$zslClipped, dark=$darkCount, baseFwd=$baseForwardNeed, long=$brightCount"
+                )
                 if (subHandles.isNotEmpty()) NativeCamera.combineBurstSnapshots(subHandles.toLongArray()) else 0L
             }
+
+            // Clear ZSL ring after bracket capture so next shot won't mix leftover bracket exposures
+            runCatching { cam.clearZslRing() }
 
             // Unlock controls & shutter IMMEDIATELY after capture finishes!
             if (uiState.useFakeCamera) {

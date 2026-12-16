@@ -75,6 +75,9 @@ namespace motioncam {
                 int count,
                 int timeoutMs,
                 const std::function<void(int captured, int total)>& onProgress);
+        void setZslRingCapacity(int maxFrames);
+        void clearZslRing();
+        std::vector<std::shared_ptr<RawImageBuffer>> grabZslBurstFrames(int maxFrames, int maxAgeMs = 900);
         std::shared_ptr<RawPreviewTripleBuffer> previewTap() const { return mPreviewTap; }
 
         void enableRawPreview(std::shared_ptr<RawPreviewListener> listener, const int previewQuality);
@@ -147,6 +150,15 @@ namespace motioncam {
         std::mutex mPhotoReqMutex;
         std::deque<std::shared_ptr<PhotoSnapshotRequest>> mPhotoRequests;
         std::shared_ptr<BurstSnapshotRequest> mBurstRequest;
+
+        struct ZslRingEntry {
+            int64_t arrivalMonoMs = 0;
+            std::shared_ptr<RawImageBuffer> frame;
+        };
+        std::mutex mZslMutex;
+        std::atomic<int> mZslMaxFrames{0};
+        std::deque<ZslRingEntry> mZslRing;
+        int64_t mZslMinMonoMs{0};
 
         std::shared_ptr<RawPreviewListener> mPreviewListener;
     };

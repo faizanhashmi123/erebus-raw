@@ -421,6 +421,26 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
         return CaptureBurstSnapshot(frameCount, timeoutMs, listener);
     }
 
+    public void setZslRingCapacity(int capacity) {
+        if (mSessionId <= 0) return;
+        SetZslRingCapacity(capacity);
+    }
+
+    public void clearZslRing() {
+        if (mSessionId <= 0) return;
+        ClearZslRing();
+    }
+
+    public long grabZslBurstSnapshot(int maxFrames, int maxAgeMs) {
+        if (mSessionId <= 0) return 0L;
+        return GrabZslBurstSnapshot(maxFrames, maxAgeMs);
+    }
+
+    public static boolean hasBurstClippedHighlights(long handle) {
+        if (handle <= 0L) return false;
+        return HasBurstClippedHighlights(handle);
+    }
+
     public static int getBurstSnapshotFrameCount(long handle) {
         if (handle <= 0L) return 0;
         return GetBurstSnapshotFrameCount(handle);
@@ -950,6 +970,10 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
     private native void StopDirectRawPipeline(boolean keepReusableReader);
 
     private native void SetColorAdjustments(float chroma, float shadow);
+    private native void SetZslRingCapacity(int capacity);
+    private native void ClearZslRing();
+    private native long GrabZslBurstSnapshot(int maxFrames, int maxAgeMs);
+    private static native boolean HasBurstClippedHighlights(long handle);
 
     private native void PushJavaCaptureMetadata(
             long timestampNs,

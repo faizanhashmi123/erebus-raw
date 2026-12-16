@@ -1386,6 +1386,56 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
     EREBUS_REQUIRE(minHighlight > 25000 && maxHighlight < 65500);
     EREBUS_REQUIRE(maxTileEdgeJump < 0.05);
 
+    // 1c. Verify 2-tier Shasta HDR (6x short/base 0 EV + 2x long +2.5 EV with local moving object in long frames)
+    // Per-pixel photometric spatial deghosting must reject moving bright patch cleanly without tile blocks.
+    std::vector<std::shared_ptr<motioncam::RawImageBuffer>> shastaBurst;
+    for (int i = 0; i < 6; ++i) shastaBurst.push_back(makeEvRaw10(30 + i, 0.0, sx[i & 3], sy[i & 3]));
+    for (int i = 0; i < 2; ++i) {
+        auto longB = makeEvRaw10(36 + i, +2.5, sx[i & 3], sy[i & 3]);
+        std::vector<uint16_t> tmpU16;
+        motioncam::FakeCameraSource::unpackBayerToU16(*longB, tmpU16);
+        // Inject moving person/hand at [140..200, 140..200] ONLY in the +2.5 EV long frames
+        for (int y = 140; y < 200; ++y) {
+            for (int x = 140; x < 200; ++x) tmpU16[static_cast<size_t>(y) * w + x] = 900;
+        }
+        const int stride = longB->rowStride;
+        uint8_t* dst = longB->data->lock(true);
+        for (int y = 140; y < 200; ++y) {
+            uint8_t* row = dst + static_cast<size_t>(y) * stride;
+            const uint16_t* sRow = tmpU16.data() + static_cast<size_t>(y) * w;
+            for (int g = 0; g < w / 4; ++g) {
+                uint8_t lsb = 0;
+                for (int p = 0; p < 4; ++p) {
+                    const uint16_t v = sRow[g * 4 + p];
+                    row[g * 5 + p] = static_cast<uint8_t>((v >> 2) & 0xFFu);
+                    lsb |= static_cast<uint8_t>((v & 0x03u) << (p * 2));
+                }
+                row[g * 5 + 4] = lsb;
+            }
+        }
+        longB->data->unlock();
+        shastaBurst.push_back(std::move(longB));
+    }
+    auto shastaMerged = motioncam::SuperResEngine::mergeBurst(shastaBurst, camMeta, hdrCfg);
+    EREBUS_REQUIRE(shastaMerged.success);
+    EREBUS_REQUIRE(shastaMerged.isLinearRgb);
+    double ghostZoneSum = 0.0, refZoneSum = 0.0;
+    size_t ghostCnt = 0, refCnt = 0;
+    for (int y = 300; y < 380; y += 2) {
+        const uint16_t* row = shastaMerged.outLinearRgb16.ptr<uint16_t>(y);
+        for (int x = 300; x < 380; x += 2) {
+            ghostZoneSum += static_cast<double>(row[x * 3 + 1]);
+            ghostCnt++;
+        }
+        for (int x = 120; x < 200; x += 2) {
+            refZoneSum += static_cast<double>(row[x * 3 + 1]);
+            refCnt++;
+        }
+    }
+    const double meanGhostZone = ghostZoneSum / std::max<size_t>(1, ghostCnt);
+    const double meanStaticZone = refZoneSum / std::max<size_t>(1, refCnt);
+    EREBUS_REQUIRE(std::abs(meanGhostZone - meanStaticZone) < 12000.0); // Moving object in +2.5 EV rejected!
+
     // 1b. Verify 1x Native Bayer Merge (12 MP+ non-HDR) across a smooth gradient + motion-ghosted 0 EV burst -> ZERO square tile steps!
     std::vector<std::shared_ptr<motioncam::RawImageBuffer>> smooth1xBurst;
     for (int i = 0; i < 6; ++i) {
