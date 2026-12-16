@@ -3,6 +3,12 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+def keystorePropsFile = rootProject.file("keystore.properties")
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
 android {
     namespace 'com.erebus.raw'
     compileSdk 34
@@ -31,12 +37,27 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            def ksPath = System.getenv("EREBUS_KEYSTORE_PATH") ?: keystoreProps.getProperty("storeFile")
+            def ksPass = System.getenv("EREBUS_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword")
+            def kAlias = System.getenv("EREBUS_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias")
+            def kPass = System.getenv("EREBUS_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword")
+            if (ksPath != null && ksPass != null && kAlias != null && kPass != null && file(ksPath).exists()) {
+                storeFile file(ksPath)
+                storePassword ksPass
+                keyAlias kAlias
+                keyPassword kPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
             shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.release.storeFile != null ? signingConfigs.release : signingConfigs.debug
         }
         debug {
             minifyEnabled false

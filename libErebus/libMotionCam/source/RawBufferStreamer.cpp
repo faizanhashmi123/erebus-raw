@@ -38,7 +38,8 @@ namespace motioncam {
         mWrittenFrames(0),
         mAcceptedFrames(0),
         mWrittenBytes(0),
-        mDroppedFrames(0)
+        mDroppedFrames(0),
+        mWriteError(false)
     {
     }
 
@@ -65,6 +66,7 @@ namespace motioncam {
         mWrittenBytes = 0;
         mAcceptedFrames = 0;
         mDroppedFrames = 0;
+        mWriteError = false;
         
         // Start audio interface
         if(audioInterface && audioFd >= 0) {
@@ -104,7 +106,7 @@ namespace motioncam {
     static const size_t MAX_QUEUED_STREAM_BUFFERS = 128;
 
     void RawBufferStreamer::add(const std::shared_ptr<RawImageBuffer>& frame) {
-        if (mUnprocessedBuffers.size_approx() >= MAX_QUEUED_STREAM_BUFFERS) {
+        if (mWriteError.load() || !mRunning.load() || mUnprocessedBuffers.size_approx() >= MAX_QUEUED_STREAM_BUFFERS) {
             ++mDroppedFrames;
             RawBufferManager::get().discardBuffer(frame);
             return;
@@ -438,22 +440,55 @@ namespace motioncam {
         std::shared_ptr<RawImageBuffer> buffer;
         size_t start, end;
 
-        auto container = RawContainer::Create(fd, cameraMetadata, numContainers, extraData);
+        std::unique_ptr<RawContainer> container;
+        try {
+            container = RawContainer::Create(fd, cameraMetadata, numContainers, extraData);
+        } catch (const std::exception& e) {
+            logger::log(std::string("RawBufferStreamer::doStream create failed: ") + e.what());
+            mWriteError = true;
+            mRunning = false;
+            mProcessingRunning = false;
+            return;
+        } catch (...) {
+            logger::log("RawBufferStreamer::doStream create failed (unknown exception)");
+            mWriteError = true;
+            mRunning = false;
+            mProcessingRunning = false;
+            return;
+        }
+
         auto lastCheckpoint = std::chrono::steady_clock::now();
         int framesSinceCheckpoint = 0;
 
-        while(mRunning) {
+        while(mRunning && !mWriteError.load()) {
             if(!mReadyBuffers.wait_dequeue_timed(buffer, std::chrono::milliseconds(100))) {
                 continue;
             }
 
-            container->add(*buffer, true);
+            bool writeOk = true;
+            try {
+                container->add(*buffer, true);
+            } catch (const std::exception& e) {
+                logger::log(std::string("RawBufferStreamer::doStream write failed: ") + e.what());
+                mWriteError = true;
+                mRunning = false;
+                writeOk = false;
+            } catch (...) {
+                logger::log("RawBufferStreamer::doStream write failed (unknown exception)");
+                mWriteError = true;
+                mRunning = false;
+                writeOk = false;
+            }
 
             start = end = 0;
             buffer->data->getValidRange(start, end);
 
-            // Return the buffer after it has been written
+            // Always return the buffer even when write failed so producer pool never starves.
             RawBufferManager::get().discardBuffer(buffer);
+
+            if (!writeOk) {
+                break;
+            }
 
             mWrittenBytes += (end - start);
             mWrittenFrames++;
@@ -463,41 +498,61 @@ namespace motioncam {
             if(framesSinceCheckpoint >= 24 ||
                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastCheckpoint).count() >= 1000)
             {
-                container->checkpointIndex();
+                try {
+                    container->checkpointIndex();
+                } catch (const std::exception& e) {
+                    logger::log(std::string("RawBufferStreamer::doStream checkpoint failed: ") + e.what());
+                    mWriteError = true;
+                    mRunning = false;
+                    break;
+                }
                 lastCheckpoint = now;
                 framesSinceCheckpoint = 0;
             }
         }
 
-        //
-        // Flush buffers
-        //
-
-        // Ready buffers
+        // Flush / discard remaining buffers safely without throwing out of std::thread.
         while(mReadyBuffers.try_dequeue(buffer)) {
-            container->add(*buffer, true);
-            
-            buffer->data->getValidRange(start, end);
-            mWrittenBytes += (end - start);
-            mWrittenFrames++;
-
+            if (!mWriteError.load()) {
+                try {
+                    container->add(*buffer, true);
+                    start = end = 0;
+                    buffer->data->getValidRange(start, end);
+                    mWrittenBytes += (end - start);
+                    mWrittenFrames++;
+                } catch (const std::exception& e) {
+                    logger::log(std::string("RawBufferStreamer::doStream flush failed: ") + e.what());
+                    mWriteError = true;
+                }
+            }
             RawBufferManager::get().discardBuffer(buffer);
         }
 
-        // Unprocessed buffers
         while(mUnprocessedBuffers.try_dequeue(buffer)) {
-            processBuffer(buffer);
-            
-            container->add(*buffer, true);
-
-            buffer->data->getValidRange(start, end);
-            mWrittenBytes += (end - start);
-            mWrittenFrames++;
-
+            if (!mWriteError.load()) {
+                processBuffer(buffer);
+                try {
+                    container->add(*buffer, true);
+                    start = end = 0;
+                    buffer->data->getValidRange(start, end);
+                    mWrittenBytes += (end - start);
+                    mWrittenFrames++;
+                } catch (const std::exception& e) {
+                    logger::log(std::string("RawBufferStreamer::doStream drain failed: ") + e.what());
+                    mWriteError = true;
+                }
+            }
             RawBufferManager::get().discardBuffer(buffer);
         }
 
-        container->commit();
+        try {
+            container->commit();
+        } catch (const std::exception& e) {
+            logger::log(std::string("RawBufferStreamer::doStream commit failed: ") + e.what());
+            mWriteError = true;
+        } catch (...) {
+            mWriteError = true;
+        }
     }
 
     bool RawBufferStreamer::isRunning() const {
@@ -521,5 +576,9 @@ namespace motioncam {
 
     int RawBufferStreamer::writtenFrames() const {
         return mWrittenFrames;
+    }
+
+    bool RawBufferStreamer::hasWriteError() const {
+        return mWriteError.load();
     }
 }

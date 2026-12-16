@@ -154,4 +154,22 @@ class CinemaUiStateTest {
         assertEquals("Off", rawPhoto12Mp.homeTileDisplayValue(ParameterTile.MONITOR))
         assertFalse(rawPhoto12Mp.hasAnyMonitorToolActive())
     }
+
+    @Test
+    fun menuDeduplicationAndPhotoFormatState() {
+        val st = CinemaUiState(photoOutputFormat = PhotoOutputFormat.RAW_AND_JPEG)
+        assertTrue(st.photoOutputFormat.savesDng)
+        assertTrue(st.photoOutputFormat.savesJpeg)
+        assertEquals(PhotoOutputFormat.JPEG, PhotoOutputFormat.fromId("jpeg"))
+
+        val camRows = st.buildMenuRows(MenuTab.CAMERA, null).map { it.id }
+        val monRows = st.buildMenuRows(MenuTab.MONITORING, null).map { it.id }
+        val recRows = st.buildMenuRows(MenuTab.RECORDING, null)
+        assertTrue(camRows.contains("cam_photo_format"))
+        assertFalse(camRows.contains("cam_log_profile"))
+        assertFalse(camRows.contains("cam_monitor_rec709"))
+        assertTrue(monRows.contains("mon_curve"))
+        assertTrue(monRows.contains("mon_rec709"))
+        assertTrue(recRows.first { it.id == "rec_compression" }.value.contains("ZSTD"))
+    }
 }

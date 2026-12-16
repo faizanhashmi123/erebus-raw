@@ -80,6 +80,13 @@ class LogVideoRecorder {
     private var muxerStarted = false
     private var firstPresentationUs = -1L
     private val encodedFrames = AtomicLong(0L)
+    private val submittedFrames = AtomicLong(0L)
+    private val droppedFramesCount = AtomicLong(0L)
+    private val writeError = AtomicBoolean(false)
+    @Volatile
+    private var lastSubmittedWallNs = 0L
+    @Volatile
+    private var targetFpsForDrops = 24.0
     private data class QueuedSample(val isVideo: Boolean, val data: ByteArray, val info: MediaCodec.BufferInfo)
     private val preMuxQueue = ArrayList<QueuedSample>(64)
 
@@ -100,6 +107,11 @@ class LogVideoRecorder {
     ): StartResult {
         stop()
         outputPfd = pfd
+        submittedFrames.set(0L)
+        droppedFramesCount.set(0L)
+        writeError.set(false)
+        lastSubmittedWallNs = 0L
+        targetFpsForDrops = fps.coerceAtLeast(1.0)
 
         // 16-pixel alignment required by Qualcomm HEVC Main10 hardware encoder
         val safeW = ((width / 16) * 16).coerceAtLeast(16)
@@ -578,8 +590,33 @@ class LogVideoRecorder {
         }
         buffer.position(info.offset)
         buffer.limit(info.offset + info.size)
-        runCatching { muxer?.writeSampleData(trackIndex, buffer, relInfo) }
+        runCatching {
+            muxer?.writeSampleData(trackIndex, buffer, relInfo)
+        }.onFailure { err ->
+            ErebusLogger.e(TAG, "LOG VIDEO muxer write failed: ${err.message}", err)
+            writeError.set(true)
+            running.set(false)
+        }
     }
+
+    fun noteFrameSubmitted() {
+        val nowNs = System.nanoTime()
+        submittedFrames.incrementAndGet()
+        val prevNs = lastSubmittedWallNs
+        lastSubmittedWallNs = nowNs
+        if (prevNs > 0L) {
+            val framePeriodNs = (1_000_000_000.0 / targetFpsForDrops.coerceIn(1.0, 240.0)).toLong()
+            val dtNs = nowNs - prevNs
+            if (dtNs > (framePeriodNs * 1.75).toLong()) {
+                val missed = ((dtNs / framePeriodNs) - 1L).coerceAtLeast(1L)
+                droppedFramesCount.addAndGet(missed)
+            }
+        }
+    }
+
+    fun droppedFrameCount(): Int = droppedFramesCount.get().toInt().coerceAtLeast(0)
+
+    fun hasWriteError(): Boolean = writeError.get()
 
     private fun writeSampleWhenReady(trackIndex: Int, buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
         if (trackIndex < 0) return

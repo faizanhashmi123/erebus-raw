@@ -48,6 +48,9 @@ object PhotoMediaStoreHelper {
         }
     }
 
+    fun photoJpegFilename(dngFilename: String): String =
+        dngFilename.replace(Regex("\\.dng$", RegexOption.IGNORE_CASE), "") + ".jpg"
+
     fun photoFilteredDngFilename(baseName: String, filterId: String, shotIndex: Int = 0, burstCount: Int = 1): String {
         val safeId = filterId.replace(Regex("[^A-Za-z0-9_-]"), "_")
         return if (burstCount <= 1) {

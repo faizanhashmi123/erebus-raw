@@ -779,16 +779,16 @@
                     style="@style/Erebus.Text.TileValue"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:minHeight="34dp"
+                    android:minHeight="48dp"
                     android:background="@drawable/bg_erebus_pill"
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
-                    android:minWidth="60dp"
+                    android:minWidth="64dp"
                     android:paddingStart="14dp"
-                    android:paddingTop="6dp"
+                    android:paddingTop="10dp"
                     android:paddingEnd="14dp"
-                    android:paddingBottom="6dp"
+                    android:paddingBottom="10dp"
                     android:text="Reset" />
             </LinearLayout>
 
@@ -841,8 +841,8 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp">
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp">
 
                 <TextView
                     android:id="@+id/lookStripCaptionText"
@@ -857,75 +857,73 @@
                     style="@style/Erebus.Text.SheetTitle"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:minWidth="64dp"
-                    android:layout_marginStart="8dp"
+                    android:minWidth="56dp"
+                    android:layout_marginStart="6dp"
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1"
                     android:text="LogC3"
                     android:textColor="@color/erebus_amber" />
 
-                <TextView
-                    android:id="@+id/lookRefPhotoBtn"
-                    style="@style/Erebus.Text.Caption"
+                <LinearLayout
+                    android:id="@+id/lookStripActionsRow"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:minHeight="34dp"
-                    android:background="@drawable/bg_erebus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingStart="10dp"
-                    android:paddingTop="6dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="6dp"
-                    android:text="Photo: Fruit"
-                    android:textColor="@color/erebus_text_primary" />
-            </LinearLayout>
+                    android:gravity="end|center_vertical"
+                    android:orientation="horizontal">
 
-            <LinearLayout
-                android:id="@+id/lookStripActionsRow"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:gravity="end|center_vertical"
-                android:orientation="horizontal"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp">
+                    <TextView
+                        android:id="@+id/lookRefPhotoBtn"
+                        style="@style/Erebus.Text.Caption"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_erebus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="9dp"
+                        android:paddingTop="6dp"
+                        android:paddingEnd="9dp"
+                        android:paddingBottom="6dp"
+                        android:text="Photo: Fruit"
+                        android:textColor="@color/erebus_text_primary" />
 
-                <TextView
-                    android:id="@+id/lookLoadCubeBtn"
-                    style="@style/Erebus.Text.Caption"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:minHeight="34dp"
-                    android:layout_marginEnd="6dp"
-                    android:background="@drawable/bg_erebus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingStart="10dp"
-                    android:paddingTop="6dp"
-                    android:paddingEnd="10dp"
-                    android:paddingBottom="6dp"
-                    android:text=".cube"
-                    android:textColor="@color/erebus_text_primary" />
+                    <TextView
+                        android:id="@+id/lookLoadCubeBtn"
+                        style="@style/Erebus.Text.Caption"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_erebus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="9dp"
+                        android:paddingTop="6dp"
+                        android:paddingEnd="9dp"
+                        android:paddingBottom="6dp"
+                        android:text=".cube"
+                        android:textColor="@color/erebus_text_primary" />
 
-                <TextView
-                    android:id="@+id/lookMonitorRec709Btn"
-                    style="@style/Erebus.Text.Caption"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:minHeight="34dp"
-                    android:background="@drawable/bg_erebus_pill"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:gravity="center"
-                    android:paddingStart="12dp"
-                    android:paddingTop="6dp"
-                    android:paddingEnd="12dp"
-                    android:paddingBottom="6dp"
-                    android:text="Monitor Rec.709"
-                    android:textColor="@color/erebus_text_primary" />
+                    <TextView
+                        android:id="@+id/lookMonitorRec709Btn"
+                        style="@style/Erebus.Text.Caption"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="34dp"
+                        android:background="@drawable/bg_erebus_pill"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center"
+                        android:paddingStart="10dp"
+                        android:paddingTop="6dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="6dp"
+                        android:text="Rec.709"
+                        android:textColor="@color/erebus_text_primary" />
+                </LinearLayout>
             </LinearLayout>
 
             <HorizontalScrollView

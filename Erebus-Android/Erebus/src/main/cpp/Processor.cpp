@@ -15,6 +15,9 @@
 
 #include <android/bitmap.h>
 #include <unistd.h>
+#include <mutex>
+#include <memory>
+#include <vector>
 
 static std::string gLastError;
 
@@ -405,4 +408,109 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_processor_NativeProcessor_Generat
 extern "C"
 JNIEXPORT void JNICALL Java_com_erebus_raw_processor_NativeProcessor_CloseFd(JNIEnv *env, jclass thiz, jint fd) {
     close(fd);
+}
+
+namespace {
+struct RawPlaybackSession {
+    std::vector<std::unique_ptr<motioncam::RawContainer>> containers;
+    std::vector<motioncam::util::ContainerFrame> orderedFrames;
+    std::mutex mutex;
+};
+} // namespace
+
+extern "C"
+JNIEXPORT jlong JNICALL Java_com_erebus_raw_processor_NativeProcessor_OpenRawVideoSession(
+        JNIEnv *env,
+        jobject thiz,
+        jintArray jfds)
+{
+    if (!jfds) return 0;
+    jsize len = env->GetArrayLength(jfds);
+    if (len <= 0) return 0;
+    jint* fdsArray = env->GetIntArrayElements(jfds, nullptr);
+    if (!fdsArray) return 0;
+
+    auto* session = new RawPlaybackSession();
+    try {
+        for (jsize i = 0; i < len; ++i) {
+            auto c = motioncam::RawContainer::Open(fdsArray[i]);
+            if (c) {
+                session->containers.push_back(std::move(c));
+            }
+        }
+        if (!session->containers.empty()) {
+            motioncam::util::GetOrderedFrames(session->containers, session->orderedFrames);
+        }
+    } catch (const std::exception& e) {
+        gLastError = e.what();
+    }
+    env->ReleaseIntArrayElements(jfds, fdsArray, JNI_ABORT);
+
+    if (session->containers.empty() || session->orderedFrames.empty()) {
+        delete session;
+        return 0;
+    }
+    return reinterpret_cast<jlong>(session);
+}
+
+extern "C"
+JNIEXPORT jint JNICALL Java_com_erebus_raw_processor_NativeProcessor_GetRawVideoSessionFrameCount(
+        JNIEnv *env,
+        jobject thiz,
+        jlong handle)
+{
+    auto* session = reinterpret_cast<RawPlaybackSession*>(handle);
+    if (!session) return 0;
+    std::lock_guard<std::mutex> lock(session->mutex);
+    return static_cast<jint>(session->orderedFrames.size());
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_erebus_raw_processor_NativeProcessor_RenderRawVideoSessionFrame(
+        JNIEnv *env,
+        jobject thiz,
+        jlong handle,
+        jint frameIndex,
+        jint downscale,
+        jobject listener)
+{
+    auto* session = reinterpret_cast<RawPlaybackSession*>(handle);
+    if (!session || !listener) return JNI_FALSE;
+
+    jobject listenerClass = env->GetObjectClass(listener);
+    if (!listenerClass) return JNI_FALSE;
+    jmethodID callbackMethod = env->GetMethodID(
+            reinterpret_cast<jclass>(listenerClass), "createBitmap", "(III)Landroid/graphics/Bitmap;");
+    if (!callbackMethod) return JNI_FALSE;
+
+    try {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        if (frameIndex < 0 || static_cast<size_t>(frameIndex) >= session->orderedFrames.size()) {
+            return JNI_FALSE;
+        }
+        const auto& ref = session->orderedFrames[static_cast<size_t>(frameIndex)];
+        auto& container = session->containers[ref.containerIndex];
+        auto frame = container->loadFrame(ref.frameName);
+        if (!frame) return JNI_FALSE;
+
+        const int ds = std::max(1, static_cast<int>(downscale));
+        auto output = motioncam::ImageProcessor::createFastPreview(
+                *frame, ds, ds, container->getCameraMetadata());
+        jobject dst = env->CallObjectMethod(listener, callbackMethod, output.width(), output.height(), 0);
+        if (!dst) return JNI_FALSE;
+        return motioncam::CopyBitmap(env, output, dst) ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& e) {
+        gLastError = e.what();
+        return JNI_FALSE;
+    }
+}
+
+extern "C"
+JNIEXPORT void JNICALL Java_com_erebus_raw_processor_NativeProcessor_CloseRawVideoSession(
+        JNIEnv *env,
+        jobject thiz,
+        jlong handle)
+{
+    auto* session = reinterpret_cast<RawPlaybackSession*>(handle);
+    delete session;
 }

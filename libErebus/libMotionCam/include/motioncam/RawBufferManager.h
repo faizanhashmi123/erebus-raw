@@ -43,6 +43,7 @@ namespace motioncam {
         bool removeBuffer();
         void recordingStats(size_t& outMemoryUseBytes, float& outFps, size_t& outOutputSizeBytes);
         void recordingStats(size_t& outMemoryUseBytes, float& outFps, size_t& outOutputSizeBytes, int& outDroppedFrames, int& outWrittenFrames);
+        bool hasStreamWriteError() const;
         void recordDroppedFrame();
         int droppedFrames() const;
         int writtenFrames() const;
@@ -109,6 +110,7 @@ namespace motioncam {
         std::atomic<int> mConsumerDroppedFrames;
         int mLastDroppedFrames = 0;
         int mLastWrittenFrames = 0;
+        bool mLastWriteError = false;
                 
         std::recursive_mutex mMutex;
         

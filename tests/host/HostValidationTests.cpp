@@ -1490,6 +1490,33 @@ void testRawVideoHighMediumTiersNonBlack(const std::string& outDir) {
     std::cout << "[PASS] RAW VIDEO High (Uncompressed) & Medium (ZSTD Lossless) non-black & bit-identical.\n";
 }
 
+void testStreamerWriteErrorSafety(const std::string& outDir) {
+    std::cout << "[TEST] RawBufferStreamer::doStream write-error safety (no std::terminate on bad fd)...\n";
+    motioncam::FakeCameraConfig cfg;
+    cfg.width = 160;
+    cfg.height = 120;
+    cfg.fps = 24.0;
+    cfg.pixelFormat = motioncam::PixelFormat::RAW10;
+    motioncam::FakeCameraSource src(cfg);
+
+    const std::string roPath = outDir + "/readonly_fail.container";
+    int wfd = ::open(roPath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    EREBUS_REQUIRE(wfd >= 0);
+    ::close(wfd);
+    int roFd = ::open(roPath.c_str(), O_RDONLY);
+    EREBUS_REQUIRE(roFd >= 0);
+
+    motioncam::RawBufferStreamer streamer;
+    streamer.start({roFd}, -1, nullptr, 1, src.buildCameraMetadata(), json11::Json::object{});
+    for (int i = 0; i < 3; ++i) {
+        streamer.add(src.generateFrame(i));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    streamer.stop();
+    EREBUS_REQUIRE(streamer.hasWriteError());
+    std::cout << "[PASS] RawBufferStreamer caught write error cleanly without crashing.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1512,6 +1539,7 @@ int main(int argc, char** argv) {
     testSuperResBurstAndGhostRejection(outDir);
     testHdrBracketAndLutBayerDng(outDir);
     testRawVideoHighMediumTiersNonBlack(outDir);
+    testStreamerWriteErrorSafety(outDir);
 
     std::cout << "ALL_HOST_CPP_TESTS_PASSED\n";
     return 0;

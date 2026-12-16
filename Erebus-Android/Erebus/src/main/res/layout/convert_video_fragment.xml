@@ -209,14 +209,14 @@
                 android:id="@+id/multiSelectAllBtn"
                 style="@style/Erebus.Text.TileValue"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="48dp"
                 android:layout_marginEnd="8dp"
                 android:background="@drawable/bg_erebus_pill"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
                 android:text="Select All"
                 android:textColor="@color/erebus_text_primary" />
 
@@ -224,14 +224,14 @@
                 android:id="@+id/multiSelectDeleteBtn"
                 style="@style/Erebus.Text.TileValue"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="48dp"
                 android:layout_marginEnd="8dp"
                 android:background="@drawable/bg_erebus_pill"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
                 android:text="Delete (0)"
                 android:textColor="@color/erebus_red" />
 
@@ -239,13 +239,13 @@
                 android:id="@+id/multiSelectCancelBtn"
                 style="@style/Erebus.Text.TileValue"
                 android:layout_width="wrap_content"
-                android:layout_height="34dp"
+                android:layout_height="48dp"
                 android:background="@drawable/bg_erebus_pill"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingStart="12dp"
-                android:paddingEnd="12dp"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
                 android:text="Cancel"
                 android:textColor="@color/erebus_text_secondary" />
         </LinearLayout>
@@ -356,7 +356,7 @@
                     android:background="@drawable/bg_erebus_card"
                     android:clipToOutline="true">
 
-                    <ImageView
+                    <com.github.chrisbanes.photoview.PhotoView
                         android:id="@+id/detailThumbnail"
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
@@ -391,12 +391,12 @@
 
                         <ImageButton
                             android:id="@+id/detailPlayPauseBtn"
-                            android:layout_width="38dp"
-                            android:layout_height="38dp"
+                            android:layout_width="48dp"
+                            android:layout_height="48dp"
                             android:layout_marginEnd="8dp"
                             android:background="@drawable/bg_erebus_pill"
                             android:contentDescription="Play or pause clip"
-                            android:padding="9dp"
+                            android:padding="13dp"
                             android:scaleType="centerInside"
                             android:src="@drawable/ic_erebus_play" />
 
@@ -766,6 +766,48 @@
 
                 <View
                     android:id="@+id/exportOptBothRadio"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:layout_marginStart="12dp"
+                    android:background="@drawable/bg_erebus_lens_dashed" />
+            </LinearLayout>
+
+            <!-- Card 4: MP4 Video -->
+            <LinearLayout
+                android:id="@+id/exportOptMp4Card"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_erebus_card"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        style="@style/Erebus.Text.Body"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="MP4 Video"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        style="@style/Erebus.Text.Caption"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Ready-to-share H.264 video with sound" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/exportOptMp4Radio"
                     android:layout_width="20dp"
                     android:layout_height="20dp"
                     android:layout_marginStart="12dp"

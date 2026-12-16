@@ -1221,16 +1221,18 @@ JNIEXPORT jobject JNICALL Java_com_erebus_raw_camera_NativeCamera_GetVideoRecord
 
     RawBufferManager::get().recordingStats(memoryUseBytes, fps, writtenBytes, droppedFrames, writtenFrames);
     float bufferUse = RawBufferManager::get().bufferSpaceUse();
+    jboolean writeError = RawBufferManager::get().hasStreamWriteError() ? JNI_TRUE : JNI_FALSE;
 
     jclass nativeClass = env->FindClass("com/erebus/raw/camera/VideoRecordingStats");
     return env->NewObject(
             nativeClass,
-            env->GetMethodID(nativeClass, "<init>", "(FFJII)V"),
+            env->GetMethodID(nativeClass, "<init>", "(FFJIIZ)V"),
             bufferUse,
             fps,
             static_cast<jlong>(writtenBytes),
             static_cast<jint>(droppedFrames),
-            static_cast<jint>(writtenFrames));
+            static_cast<jint>(writtenFrames),
+            writeError);
 }
 
 extern "C"
@@ -1471,6 +1473,142 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_CapturePhotoD
         gLastError = e.what();
         return JNI_FALSE;
     }
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_CapturePhotoWithOptionsToFds(
+        JNIEnv *env,
+        jobject thiz,
+        jint dngFd,
+        jint jpegFd,
+        jint screenOrientation,
+        jboolean enableCompression,
+        jboolean useLut,
+        jint curveMode,
+        jboolean monitorAsRec709,
+        jfloatArray rec709ToTargetArr,
+        jfloatArray targetToRec709Arr,
+        jint lutSize,
+        jfloatArray lutDataArr,
+        jfloatArray domainMinArr,
+        jfloatArray domainMaxArr)
+{
+    auto closeUnused = [&]() {
+        if (dngFd >= 0) ::close(dngFd);
+        if (jpegFd >= 0) ::close(jpegFd);
+    };
+
+    if (dngFd < 0 && jpegFd < 0) {
+        return JNI_FALSE;
+    }
+
+    std::shared_ptr<motioncam::RawImageConsumer> consumer = activeImageConsumer();
+    std::shared_ptr<motioncam::CameraDescription> desc = activeCameraDescription();
+    if (!consumer || !desc) {
+        closeUnused();
+        return JNI_FALSE;
+    }
+
+    auto frame = consumer->captureNextRawFrame(2000);
+    if (!frame || frame->width <= 0 || frame->height <= 0 || !frame->data) {
+        closeUnused();
+        return JNI_FALSE;
+    }
+
+    std::vector<uint16_t> bayerU16;
+    motioncam::FakeCameraSource::unpackBayerToU16(*frame, bayerU16);
+    if (bayerU16.size() < static_cast<size_t>(frame->width) * static_cast<size_t>(frame->height)) {
+        closeUnused();
+        return JNI_FALSE;
+    }
+
+    cv::Mat bayerMat(frame->height, frame->width, CV_16U, bayerU16.data());
+    auto orient = static_cast<motioncam::ScreenOrientation>(screenOrientation);
+    frame->metadata.screenOrientation = orient;
+
+    jfloat* r2tPtr = (rec709ToTargetArr && env->GetArrayLength(rec709ToTargetArr) >= 9)
+            ? env->GetFloatArrayElements(rec709ToTargetArr, nullptr) : nullptr;
+    jfloat* t2rPtr = (targetToRec709Arr && env->GetArrayLength(targetToRec709Arr) >= 9)
+            ? env->GetFloatArrayElements(targetToRec709Arr, nullptr) : nullptr;
+    jfloat* lutPtr = (lutDataArr && lutSize >= 2 && env->GetArrayLength(lutDataArr) >= lutSize * lutSize * lutSize * 3)
+            ? env->GetFloatArrayElements(lutDataArr, nullptr) : nullptr;
+    jfloat* dMinPtr = (domainMinArr && env->GetArrayLength(domainMinArr) >= 3)
+            ? env->GetFloatArrayElements(domainMinArr, nullptr) : nullptr;
+    jfloat* dMaxPtr = (domainMaxArr && env->GetArrayLength(domainMaxArr) >= 3)
+            ? env->GetFloatArrayElements(domainMaxArr, nullptr) : nullptr;
+
+    auto releaseArrays = [&]() {
+        if (r2tPtr) env->ReleaseFloatArrayElements(rec709ToTargetArr, r2tPtr, JNI_ABORT);
+        if (t2rPtr) env->ReleaseFloatArrayElements(targetToRec709Arr, t2rPtr, JNI_ABORT);
+        if (lutPtr) env->ReleaseFloatArrayElements(lutDataArr, lutPtr, JNI_ABORT);
+        if (dMinPtr) env->ReleaseFloatArrayElements(domainMinArr, dMinPtr, JNI_ABORT);
+        if (dMaxPtr) env->ReleaseFloatArrayElements(domainMaxArr, dMaxPtr, JNI_ABORT);
+    };
+
+    bool ok = true;
+    try {
+        if (dngFd >= 0) {
+            if (useLut == JNI_TRUE && lutPtr && lutSize >= 2) {
+                motioncam::util::DngLutProfileConfig lutCfg;
+                lutCfg.profileName = "Erebus Film LUT";
+                lutCfg.curveMode = curveMode;
+                lutCfg.monitorAsRec709 = (monitorAsRec709 == JNI_TRUE);
+                lutCfg.rec709ToTarget3x3 = r2tPtr;
+                lutCfg.targetToRec7093x3 = t2rPtr;
+                lutCfg.lutSize = lutSize;
+                lutCfg.lutRgbData = lutPtr;
+                lutCfg.domainMin3 = dMinPtr;
+                lutCfg.domainMax3 = dMaxPtr;
+                lutCfg.colorChroma = gColorChroma.load();
+                lutCfg.colorShadow = gColorShadow.load();
+                motioncam::util::WriteDngWithLut(
+                        bayerMat, desc->metadata, frame->metadata, orient,
+                        enableCompression == JNI_TRUE, true, lutCfg, dngFd);
+            } else {
+                motioncam::util::WriteDng(
+                        bayerMat, desc->metadata, frame->metadata, orient,
+                        enableCompression == JNI_TRUE, true, dngFd);
+            }
+        }
+
+        if (jpegFd >= 0) {
+            const bool applyFilter = (useLut == JNI_TRUE && lutPtr && lutSize >= 2);
+            cv::Mat bgr = motioncam::ImageProcessor::renderFilteredBgrFromBayer16(
+                    bayerMat,
+                    desc->metadata,
+                    frame->metadata,
+                    orient,
+                    applyFilter ? curveMode : 0,
+                    applyFilter ? (monitorAsRec709 == JNI_TRUE) : false,
+                    applyFilter ? r2tPtr : nullptr,
+                    applyFilter ? t2rPtr : nullptr,
+                    applyFilter ? lutSize : 0,
+                    applyFilter ? lutPtr : nullptr,
+                    applyFilter ? dMinPtr : nullptr,
+                    applyFilter ? dMaxPtr : nullptr,
+                    gColorChroma.load(),
+                    gColorShadow.load());
+            std::vector<uchar> encoded;
+            if (!bgr.empty() && cv::imencode(".jpg", bgr, encoded, {cv::IMWRITE_JPEG_QUALITY, 95})) {
+                size_t total = 0;
+                while (total < encoded.size()) {
+                    ssize_t w = ::write(jpegFd, encoded.data() + total, encoded.size() - total);
+                    if (w <= 0) { ok = false; break; }
+                    total += static_cast<size_t>(w);
+                }
+            } else {
+                ok = false;
+            }
+            ::close(jpegFd);
+        }
+    } catch (const std::exception& e) {
+        gLastError = e.what();
+        ok = false;
+        if (jpegFd >= 0) ::close(jpegFd);
+    }
+
+    releaseArrays();
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 namespace {

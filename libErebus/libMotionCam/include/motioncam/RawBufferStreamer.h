@@ -40,6 +40,7 @@ namespace motioncam {
         size_t writenOutputBytes() const;
         int droppedFrames() const;
         int writtenFrames() const;
+        bool hasWriteError() const;
 
         void cropAndBin(RawImageBuffer& buffer) const;
         void crop(RawImageBuffer& buffer) const;
@@ -72,6 +73,7 @@ namespace motioncam {
         std::atomic<int> mAcceptedFrames;
         std::atomic<size_t> mWrittenBytes;
         std::atomic<int> mDroppedFrames;
+        std::atomic<bool> mWriteError;
         std::chrono::steady_clock::time_point mStartTime;
         
         moodycamel::BlockingConcurrentQueue<std::shared_ptr<RawImageBuffer>> mUnprocessedBuffers;

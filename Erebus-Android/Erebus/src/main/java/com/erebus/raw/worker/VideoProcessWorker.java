@@ -28,6 +28,7 @@ import com.erebus.raw.processor.NativeProcessor;
 import com.erebus.raw.recording.ExportEstimator;
 import com.erebus.raw.recording.ExportFormat;
 import com.erebus.raw.recording.ExportSpaceCheck;
+import com.erebus.raw.recording.RawToMp4Exporter;
 
 import org.apache.commons.io.IOUtils;
 
@@ -48,18 +49,21 @@ public class VideoProcessWorker extends Worker implements NativeDngConverterList
         EXPORT,
         EXPORT_MLV,
         EXPORT_BOTH,
+        EXPORT_MP4,
         MOVE
     }
 
     public static boolean isExportMode(WorkerMode mode) {
         return mode == WorkerMode.EXPORT
                 || mode == WorkerMode.EXPORT_MLV
-                || mode == WorkerMode.EXPORT_BOTH;
+                || mode == WorkerMode.EXPORT_BOTH
+                || mode == WorkerMode.EXPORT_MP4;
     }
 
     public static ExportFormat toExportFormat(WorkerMode mode) {
         if (mode == WorkerMode.EXPORT_MLV) return ExportFormat.MLV;
         if (mode == WorkerMode.EXPORT_BOTH) return ExportFormat.BOTH;
+        if (mode == WorkerMode.EXPORT_MP4) return ExportFormat.MP4;
         return ExportFormat.DNG_SEQUENCE;
     }
 
@@ -186,6 +190,53 @@ public class VideoProcessWorker extends Worker implements NativeDngConverterList
         return mNativeProcessor.processRawVideoToMlv(
                 finalFds, -1, 0, -1,
                 mCropLeft, mCropTop, mCropWidth, mCropHeight, mBurnCrop, this);
+    }
+
+    private boolean processVideoToMp4(List<Uri> inputUris, Uri audioInputUri) throws IOException {
+        mCreatingMlvChunks = false;
+        final int[] finalFds = openInputFds(inputUris);
+        DocumentFile outFile = mOutputDocument.createFile("video/mp4", mInputName + ".mp4");
+        if (outFile == null) {
+            for (int fd : finalFds) NativeProcessor.closeFd(fd);
+            return false;
+        }
+        ContentResolver resolver = getApplicationContext().getContentResolver();
+        ParcelFileDescriptor outPfd = resolver.openFileDescriptor(outFile.getUri(), "rw");
+        if (outPfd == null) {
+            for (int fd : finalFds) NativeProcessor.closeFd(fd);
+            return false;
+        }
+        ParcelFileDescriptor audioPfd = audioInputUri != null
+                ? resolver.openFileDescriptor(audioInputUri, "r", null)
+                : null;
+        try {
+            return RawToMp4Exporter.INSTANCE.exportToMp4(
+                    mNativeProcessor,
+                    finalFds,
+                    audioPfd,
+                    outPfd,
+                    mCropLeft,
+                    mCropTop,
+                    mCropWidth,
+                    mCropHeight,
+                    mBurnCrop,
+                    new RawToMp4Exporter.Listener() {
+                        @Override
+                        public void onProgress(int percent) {
+                            VideoProcessWorker.this.onProgressUpdate(percent);
+                        }
+
+                        @Override
+                        public boolean isCancelled() {
+                            return VideoProcessWorker.this.isStopped();
+                        }
+                    });
+        } finally {
+            try { outPfd.close(); } catch (Exception ignored) {}
+            if (audioPfd != null) {
+                try { audioPfd.close(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     private boolean init() {
@@ -376,6 +427,12 @@ public class VideoProcessWorker extends Worker implements NativeDngConverterList
                         mProgressScale = 50;
                         exportOk = processVideoToMlv(videoUris, audioInputUri);
                     }
+                }
+                else if(workerMode == WorkerMode.EXPORT_MP4) {
+                    Log.i(TAG, "Exporting MP4 " + TextUtils.join(",", inputVideoUriString));
+                    mProgressBase = 0;
+                    mProgressScale = 100;
+                    exportOk = processVideoToMp4(videoUris, audioInputUri);
                 }
                 else if(workerMode == WorkerMode.MOVE) {
                     Log.i(TAG, "Moving video segments " + TextUtils.join(",", inputVideoUriString));

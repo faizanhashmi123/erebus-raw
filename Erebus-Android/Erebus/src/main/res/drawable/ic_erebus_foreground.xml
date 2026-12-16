@@ -4,12 +4,20 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Outer cinema lens ring (Hasselblad amber) -->
     <path
-        android:fillColor="#000000"
-        android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0" />
+        android:fillColor="#111111"
+        android:pathData="M54,54m-32,0a32,32 0,1 1,64 0a32,32 0,1 1,-64 0"
+        android:strokeColor="#FF6A00"
+        android:strokeWidth="4.2" />
+    <!-- Inner REC ring (crimson red) -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M54,54m-24,0a24,24 0,1 1,48 0a24,24 0,1 1,-48 0"
+        android:pathData="M54,54m-20,0a20,20 0,1 1,40 0a20,20 0,1 1,-40 0"
         android:strokeColor="#FF2D2D"
-        android:strokeWidth="4.2" />
+        android:strokeWidth="2.8" />
+    <!-- Center matte optics dot -->
+    <path
+        android:fillColor="#FF6A00"
+        android:pathData="M54,54m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0" />
 </vector>

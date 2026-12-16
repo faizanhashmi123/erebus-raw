@@ -8,6 +8,7 @@ import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
@@ -17,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
@@ -115,7 +117,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     // Detail screen views (Screen 2)
     private View mDetailOverlay;
     private TextView mDetailClipName;
-    private ImageView mDetailThumbnail;
+    private com.github.chrisbanes.photoview.PhotoView mDetailThumbnail;
     private TextureView mDetailVideoTexture;
     private CropDragOverlayView mDetailCropOverlay;
     private View mDetailScrubRow;
@@ -130,6 +132,13 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     private boolean mIsPlayingDetail = false;
     private long mRawPlayStartWallMs = 0L;
     private float mRawPlayOffsetMs = 0f;
+    private final com.erebus.raw.processor.NativeProcessor mPlaybackProcessor = new com.erebus.raw.processor.NativeProcessor();
+    private final java.util.concurrent.ExecutorService mRawDecodeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private volatile long mRawPlaybackSessionHandle = 0L;
+    private volatile int mRawPlaybackFrameCount = 0;
+    private final java.util.concurrent.atomic.AtomicBoolean mRawDecodeInFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile int mLastDecodedFrameIdx = -1;
+    private Bitmap mRawPlaybackReusableBmp = null;
     private View mDetailCropControlsPanel;
     private LinearLayout mDetailCropPresetsRow;
     private TextView mDetailCropSummaryText;
@@ -156,9 +165,11 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     private View mExportOptDngCard;
     private View mExportOptMlvCard;
     private View mExportOptBothCard;
+    private View mExportOptMp4Card;
     private View mExportOptDngRadio;
     private View mExportOptMlvRadio;
     private View mExportOptBothRadio;
+    private View mExportOptMp4Radio;
     private CheckBox mDetailBurnCropCheckbox;
     private TextView mExportSheetSpaceText;
     private View mExportSheetConfirmBtn;
@@ -562,9 +573,11 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         mExportOptDngCard = view.findViewById(R.id.exportOptDngCard);
         mExportOptMlvCard = view.findViewById(R.id.exportOptMlvCard);
         mExportOptBothCard = view.findViewById(R.id.exportOptBothCard);
+        mExportOptMp4Card = view.findViewById(R.id.exportOptMp4Card);
         mExportOptDngRadio = view.findViewById(R.id.exportOptDngRadio);
         mExportOptMlvRadio = view.findViewById(R.id.exportOptMlvRadio);
         mExportOptBothRadio = view.findViewById(R.id.exportOptBothRadio);
+        mExportOptMp4Radio = view.findViewById(R.id.exportOptMp4Radio);
         mDetailBurnCropCheckbox = view.findViewById(R.id.detailBurnCropCheckbox);
         mExportSheetSpaceText = view.findViewById(R.id.exportSheetSpaceText);
         mExportSheetConfirmBtn = view.findViewById(R.id.exportSheetConfirmBtn);
@@ -685,6 +698,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         mExportOptDngCard.setOnClickListener(v -> selectSheetExportMode(VideoProcessWorker.WorkerMode.EXPORT));
         mExportOptMlvCard.setOnClickListener(v -> selectSheetExportMode(VideoProcessWorker.WorkerMode.EXPORT_MLV));
         mExportOptBothCard.setOnClickListener(v -> selectSheetExportMode(VideoProcessWorker.WorkerMode.EXPORT_BOTH));
+        mExportOptMp4Card.setOnClickListener(v -> selectSheetExportMode(VideoProcessWorker.WorkerMode.EXPORT_MP4));
         mDetailBurnCropCheckbox.setOnCheckedChangeListener((btn, checked) -> {
             if (mDetailBurnCrop != checked) {
                 mDetailBurnCrop = checked;
@@ -765,14 +779,17 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         boolean dng = mode == VideoProcessWorker.WorkerMode.EXPORT;
         boolean mlv = mode == VideoProcessWorker.WorkerMode.EXPORT_MLV;
         boolean both = mode == VideoProcessWorker.WorkerMode.EXPORT_BOTH;
+        boolean mp4 = mode == VideoProcessWorker.WorkerMode.EXPORT_MP4;
 
         mExportOptDngCard.setBackgroundResource(dng ? R.drawable.bg_erebus_card_amber : R.drawable.bg_erebus_card);
         mExportOptMlvCard.setBackgroundResource(mlv ? R.drawable.bg_erebus_card_amber : R.drawable.bg_erebus_card);
         mExportOptBothCard.setBackgroundResource(both ? R.drawable.bg_erebus_card_amber : R.drawable.bg_erebus_card);
+        mExportOptMp4Card.setBackgroundResource(mp4 ? R.drawable.bg_erebus_card_amber : R.drawable.bg_erebus_card);
 
         mExportOptDngRadio.setBackgroundResource(dng ? R.drawable.bg_erebus_pill_solid_amber : R.drawable.bg_erebus_lens_dashed);
         mExportOptMlvRadio.setBackgroundResource(mlv ? R.drawable.bg_erebus_pill_solid_amber : R.drawable.bg_erebus_lens_dashed);
         mExportOptBothRadio.setBackgroundResource(both ? R.drawable.bg_erebus_pill_solid_amber : R.drawable.bg_erebus_lens_dashed);
+        mExportOptMp4Radio.setBackgroundResource(mp4 ? R.drawable.bg_erebus_pill_solid_amber : R.drawable.bg_erebus_lens_dashed);
 
         if (mDetailEntry != null && getContext() != null) {
             long srcBytes = ExportEstimator.INSTANCE.querySourceBytes(requireContext(), mDetailEntry.getVideoUris());
@@ -904,12 +921,15 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     @Override
     public void onDestroyView() {
         stopDetailPlayback();
+        closeRawPlaybackSessionAsync();
+        mRawDecodeExecutor.shutdownNow();
         super.onDestroyView();
     }
 
     @Override
     public void onClipClicked(VideoEntry entry, Bitmap thumbnail) {
         stopDetailPlayback();
+        closeRawPlaybackSessionAsync();
         mRawPlayOffsetMs = 0f;
         mDetailEntry = entry;
         loadInitialCropForDetailEntry(entry);
@@ -918,6 +938,15 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         boolean queued = mAdapter != null && mAdapter.isQueued(entry);
         int progress = mAdapter != null ? mAdapter.getProgress(entry) : -1;
         bindDetailOverlay(entry, thumbnail, queued, progress);
+        if (entry.isRawPhoto()) {
+            mDetailThumbnail.setZoomable(true);
+            loadFullResPhotoDetailAsync(entry);
+        } else {
+            mDetailThumbnail.setZoomable(false);
+            if (!entry.isLogVideo()) {
+                openRawPlaybackSessionAsync(entry);
+            }
+        }
     }
 
     @Override
@@ -1135,7 +1164,11 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
                 return;
             }
 
-            if (mAdapter != null) {
+            if (mRawPlaybackSessionHandle != 0L && mRawPlaybackFrameCount > 0) {
+                float frac = Math.max(0f, Math.min(1f, posMs / Math.max(1f, totalMs)));
+                int idx = Math.min(mRawPlaybackFrameCount - 1, Math.round(frac * (mRawPlaybackFrameCount - 1)));
+                requestDecodeRawSessionFrame(idx);
+            } else if (mAdapter != null) {
                 List<Bitmap> frames = mAdapter.getPreviewFramesForName(mDetailEntry.getName());
                 if (!frames.isEmpty()) {
                     float frac = Math.max(0f, Math.min(1f, posMs / Math.max(1f, totalMs)));
@@ -1365,8 +1398,8 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     private void startRawVideoPlayback(VideoEntry entry) {
         List<Bitmap> frames = mAdapter != null ? mAdapter.getPreviewFramesForName(entry.getName()) : java.util.Collections.emptyList();
         Uri audioUri = entry.getAudioUri();
-        if (frames.isEmpty() && audioUri == null) {
-            Toast.makeText(requireContext(), "Generating RAW preview frames...", Toast.LENGTH_SHORT).show();
+        if (mRawPlaybackSessionHandle == 0L && frames.isEmpty() && audioUri == null) {
+            Toast.makeText(requireContext(), "Opening RAW clip...", Toast.LENGTH_SHORT).show();
             return;
         }
 
@@ -1542,10 +1575,146 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         startActivity(Intent.createChooser(intent, "Share " + entry.getName()));
     }
 
+    private void openRawPlaybackSessionAsync(VideoEntry entry) {
+        if (entry == null || entry.getVideoUris().isEmpty() || getContext() == null) return;
+        final List<Uri> uris = new ArrayList<>(entry.getVideoUris());
+        final String targetName = entry.getName();
+        mRawDecodeExecutor.execute(() -> {
+            if (!isAdded() || mDetailEntry == null || !targetName.equals(mDetailEntry.getName())) return;
+            List<Integer> fds = new ArrayList<>(uris.size());
+            try {
+                for (Uri u : uris) {
+                    ParcelFileDescriptor pfd = requireContext().getContentResolver().openFileDescriptor(u, "r");
+                    if (pfd != null) fds.add(pfd.detachFd());
+                }
+                if (fds.isEmpty()) return;
+                int[] fdArr = new int[fds.size()];
+                for (int i = 0; i < fds.size(); i++) fdArr[i] = fds.get(i);
+                long handle = mPlaybackProcessor.openRawVideoSession(fdArr);
+                if (handle != 0L) {
+                    int count = mPlaybackProcessor.getRawVideoSessionFrameCount(handle);
+                    mRawPlaybackSessionHandle = handle;
+                    mRawPlaybackFrameCount = count;
+                    mLastDecodedFrameIdx = -1;
+                } else {
+                    for (int fd : fdArr) com.erebus.raw.processor.NativeProcessor.closeFd(fd);
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void closeRawPlaybackSessionAsync() {
+        final long handle = mRawPlaybackSessionHandle;
+        mRawPlaybackSessionHandle = 0L;
+        mRawPlaybackFrameCount = 0;
+        mLastDecodedFrameIdx = -1;
+        if (handle != 0L) {
+            mRawDecodeExecutor.execute(() -> mPlaybackProcessor.closeRawVideoSession(handle));
+        }
+    }
+
+    private void requestDecodeRawSessionFrame(final int frameIdx) {
+        final long handle = mRawPlaybackSessionHandle;
+        if (handle == 0L || frameIdx == mLastDecodedFrameIdx || !mRawDecodeInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        mRawDecodeExecutor.execute(() -> {
+            try {
+                if (handle != mRawPlaybackSessionHandle || !isAdded()) return;
+                boolean ok = mPlaybackProcessor.renderRawVideoSessionFrame(handle, frameIdx, 4, (w, h, type) -> {
+                    if (mRawPlaybackReusableBmp == null || mRawPlaybackReusableBmp.isRecycled()
+                            || mRawPlaybackReusableBmp.getWidth() != w || mRawPlaybackReusableBmp.getHeight() != h) {
+                        mRawPlaybackReusableBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    }
+                    return mRawPlaybackReusableBmp;
+                });
+                if (ok && mRawPlaybackReusableBmp != null && handle == mRawPlaybackSessionHandle) {
+                    mLastDecodedFrameIdx = frameIdx;
+                    final Bitmap frameBmp = Bitmap.createBitmap(mRawPlaybackReusableBmp);
+                    mPlaybackHandler.post(() -> {
+                        if (isAdded() && mDetailThumbnail != null && handle == mRawPlaybackSessionHandle) {
+                            mDetailThumbnail.setImageBitmap(frameBmp);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+            } finally {
+                mRawDecodeInFlight.set(false);
+            }
+        });
+    }
+
+    private void loadFullResPhotoDetailAsync(final VideoEntry entry) {
+        if (entry == null || getContext() == null) return;
+        final Uri photoUri = entry.getCompanionPreviewUri() != null
+                ? entry.getCompanionPreviewUri()
+                : (entry.getVideoUris().isEmpty() ? null : entry.getVideoUris().iterator().next());
+        if (photoUri == null) return;
+        final String targetName = entry.getName();
+        mRawDecodeExecutor.execute(() -> {
+            if (!isAdded()) return;
+            try {
+                int exifOrient = androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL;
+                try (InputStream exifIs = requireContext().getContentResolver().openInputStream(photoUri)) {
+                    if (exifIs != null) {
+                        androidx.exifinterface.media.ExifInterface exif = new androidx.exifinterface.media.ExifInterface(exifIs);
+                        exifOrient = exif.getAttributeInt(
+                                androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                                androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                        );
+                    }
+                } catch (Exception ignored) {}
+
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                try (InputStream bs = requireContext().getContentResolver().openInputStream(photoUri)) {
+                    if (bs != null) BitmapFactory.decodeStream(bs, null, bounds);
+                }
+                int maxEdge = Math.max(bounds.outWidth, bounds.outHeight);
+                int sample = 1;
+                while (maxEdge > 4096 && (maxEdge / (sample * 2)) >= 2048) {
+                    sample *= 2;
+                }
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                Bitmap fullBmp = null;
+                try (InputStream is = requireContext().getContentResolver().openInputStream(photoUri)) {
+                    if (is != null) fullBmp = BitmapFactory.decodeStream(is, null, opts);
+                }
+                if (fullBmp != null) {
+                    int deg = 0;
+                    if (exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90) deg = 90;
+                    else if (exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180) deg = 180;
+                    else if (exifOrient == androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270) deg = 270;
+                    if (deg != 0) {
+                        Matrix m = new Matrix();
+                        m.postRotate(deg);
+                        Bitmap rotated = Bitmap.createBitmap(fullBmp, 0, 0, fullBmp.getWidth(), fullBmp.getHeight(), m, true);
+                        if (rotated != fullBmp) {
+                            fullBmp.recycle();
+                            fullBmp = rotated;
+                        }
+                    }
+                    final Bitmap readyBmp = fullBmp;
+                    mPlaybackHandler.post(() -> {
+                        if (isAdded() && mDetailThumbnail != null && mDetailEntry != null && targetName.equals(mDetailEntry.getName())) {
+                            mDetailThumbnail.setImageBitmap(readyBmp);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
     private void confirmDeleteEntry(VideoEntry entry) {
+        String prompt = entry.isRawPhoto()
+                ? "Are you sure you want to delete this photo?"
+                : getString(R.string.confirm_delete);
         new AlertDialog.Builder(requireActivity(), R.style.BasicDialog)
                 .setTitle(R.string.delete)
-                .setMessage(R.string.confirm_delete)
+                .setMessage(prompt)
                 .setPositiveButton(R.string.yes, (dialog, which) -> {
                     if (deleteEntry(entry)) {
                         closeDetailOverlay();

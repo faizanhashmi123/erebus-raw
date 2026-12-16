@@ -12,6 +12,7 @@ package com.erebus.raw.recording
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -188,15 +189,25 @@ object PreRecordChecker {
         fps: Double,
         compressionFactor: Double = 0.65,
         measuredWriteOverrideMbPerSec: Double? = null,
-        runWriteBenchmark: Boolean = false
+        runWriteBenchmark: Boolean = false,
+        safTreeUri: Uri? = null
     ): PreRecordReport {
         val targetDir = storageDir ?: context.getExternalFilesDir(null) ?: context.filesDir
         var freeBytes = 0L
         var totalBytes = 0L
-        runCatching {
-            val stat = StatFs(targetDir.absolutePath)
-            freeBytes = stat.availableBytes
-            totalBytes = stat.totalBytes
+        if (safTreeUri != null) {
+            val safFree = ExportEstimator.queryUriFreeBytes(context, safTreeUri)
+            if (safFree >= 0L) {
+                freeBytes = safFree
+                totalBytes = safFree
+            }
+        }
+        if (freeBytes <= 0L) {
+            runCatching {
+                val stat = StatFs(targetDir.absolutePath)
+                freeBytes = stat.availableBytes
+                totalBytes = stat.totalBytes
+            }
         }
 
         val batteryIntent = runCatching {

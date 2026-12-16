@@ -3,3 +3,6 @@ release
 tmp_host_test_out
 **/.kotlin/
 .vscode/
+*.jks
+*.keystore
+keystore.properties

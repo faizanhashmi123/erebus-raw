@@ -27,7 +27,8 @@ data class ExportSpaceCheck(
 enum class ExportFormat {
     DNG_SEQUENCE,
     MLV,
-    BOTH
+    BOTH,
+    MP4
 }
 
 /**
@@ -73,6 +74,9 @@ object ExportEstimator {
                 val dngFactor = if (compressedDng) COMPRESSED_DNG_EXPANSION_FACTOR else UNCOMPRESSED_DNG_EXPANSION_FACTOR
                 (safeContainer * (dngFactor + MLV_EXPANSION_FACTOR)).toLong() + safeAudio * 2L + 16L * 1024L * 1024L
             }
+            ExportFormat.MP4 ->
+                // Encoded H.264/AAC MP4 is typically much smaller than the RAW container (~0.2x)
+                (safeContainer * 0.25).toLong() + 16L * 1024L * 1024L
         }
     }
 
@@ -121,7 +125,16 @@ object ExportEstimator {
         }
         return runCatching {
             val rootDoc = androidx.documentfile.provider.DocumentFile.fromTreeUri(context, treeOrFileUri)
-            val probe = rootDoc?.createFile("application/octet-stream", ".erebus_space_probe") ?: return@runCatching -1L
+                ?: return@runCatching -1L
+            // Fast path: stat the root tree document FD directly without creating temp probe files.
+            runCatching {
+                context.contentResolver.openFileDescriptor(rootDoc.uri, "r")?.use { pfd ->
+                    val stat = Os.fstatvfs(pfd.fileDescriptor)
+                    val avail = stat.f_bavail * stat.f_frsize
+                    if (avail > 0L) return@runCatching avail
+                }
+            }
+            val probe = rootDoc.createFile("application/octet-stream", ".erebus_space_probe") ?: return@runCatching -1L
             try {
                 val pfd = context.contentResolver.openFileDescriptor(probe.uri, "r") ?: return@runCatching -1L
                 pfd.use {

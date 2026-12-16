@@ -103,6 +103,20 @@ enum class PhotoResolutionMode(val label: String, val badgeSuffix: String) {
     SUPER_RES_48MP_PLUS("48 MP+", "+")
 }
 
+enum class PhotoOutputFormat(val id: String, val label: String) {
+    RAW("raw", "RAW"),
+    RAW_AND_JPEG("raw_jpeg", "RAW+JPEG"),
+    JPEG("jpeg", "JPEG");
+
+    val savesDng: Boolean get() = this == RAW || this == RAW_AND_JPEG
+    val savesJpeg: Boolean get() = this == RAW_AND_JPEG || this == JPEG
+
+    companion object {
+        fun fromId(id: String?): PhotoOutputFormat =
+            entries.firstOrNull { it.id == id } ?: RAW
+    }
+}
+
 enum class PhotoMergeFrames(val label: String, val fixedCount: Int) {
     SMALL("Small", 8),
     MEDIUM("Medium", 16),
@@ -406,7 +420,8 @@ data class CinemaUiState(
     val uiSoundsEnabled: Boolean = true,
     val menuOpen: Boolean = false,
     val activeMenuTab: MenuTab = MenuTab.CAMERA,
-    val selectedMenuRowId: String? = null
+    val selectedMenuRowId: String? = null,
+    val photoOutputFormat: PhotoOutputFormat = PhotoOutputFormat.RAW
 ) {
     fun formatBadgeText(): String {
         val fpsLabel = if (abs(fps - 23.976) < 0.01) {
@@ -772,6 +787,11 @@ data class CinemaUiState(
                     value = if (orientationLocked) "LOCKED ($orientationLabel)" else "OFF ($orientationLabel)"
                 ),
                 MenuRowItem(
+                    id = "cam_photo_format",
+                    label = "Photo File Format",
+                    value = photoOutputFormat.label
+                ),
+                MenuRowItem(
                     id = "cam_photo_burst",
                     label = "RAW Photo Burst",
                     value = if (photoBurstCount <= 1) "SINGLE (1)" else "BURST x$photoBurstCount"
@@ -790,24 +810,11 @@ data class CinemaUiState(
                     shortValue = if (gate?.logVideoEncoder?.h264Supported == true && gate.logVideoEncoder.hevc10BitSupported == false) "H.264 8-bit" else null
                 ),
                 MenuRowItem(
-                    id = "cam_log_profile",
-                    label = "Log / Color Profile",
-                    value = previewCurve.compatLabel,
-                    shortValue = previewCurve.label
-                ),
-                MenuRowItem(
                     id = "cam_log_bitdepth",
                     label = "Log Bit Depth",
                     value = "${logVideoBitDepth}-bit",
                     enabled = logVideoBitDepth == 8 || (gate?.logVideoEncoder?.hevc10BitSupported == true || gate?.logVideoEncoder?.proresSupported == true || gate?.logVideoEncoder?.dnxhrSupported == true),
                     disabledReason = "10-bit Log encoder unavailable on device"
-                ),
-                MenuRowItem(
-                    id = "cam_monitor_rec709",
-                    label = "Monitor as Rec.709",
-                    value = if (monitorAsRec709) "ON" else "OFF",
-                    enabled = previewCurve != PreviewCurve.REC709,
-                    disabledReason = "Already monitoring in Rec.709"
                 ),
                 MenuRowItem(
                     id = "cam_color_chroma",
@@ -861,7 +868,7 @@ data class CinemaUiState(
                 MenuRowItem(
                     id = "rec_compression",
                     label = "Lossless RAW Compression",
-                    value = if (losslessCompression) "ON (TurboPFor)" else "OFF"
+                    value = if (losslessCompression) "ON (ZSTD Lossless)" else "OFF (Uncompressed)"
                 ),
                 MenuRowItem(
                     id = "rec_crop",
@@ -870,8 +877,8 @@ data class CinemaUiState(
                 ),
                 MenuRowItem(
                     id = "rec_burn_crop",
-                    label = "Crop Framing & Recording",
-                    value = if (burnCropIntoExport) "Active Sensor Crop" else "Open-Gate (Guides Only)",
+                    label = "Crop Framing",
+                    value = if (burnCropIntoExport) "Crop Recorded File" else "Guides Only (Full Sensor)",
                     enabled = cropPreset != CropPreset.FULL,
                     disabledReason = "Select a non-full crop preset first"
                 ),
@@ -882,7 +889,7 @@ data class CinemaUiState(
                 ),
                 MenuRowItem(
                     id = "rec_50hz_flicker",
-                    label = "50 Hz Anti-Flicker (Burst)",
+                    label = "Indoor Light Anti-Flicker (50 Hz)",
                     value = if (antiFlicker50HzEnabled) "ON (1/100s)" else "OFF"
                 ),
                 MenuRowItem(
@@ -898,7 +905,7 @@ data class CinemaUiState(
                 MenuRowItem(
                     id = "rec_storage",
                     label = "Destination Folder",
-                    value = safTreeLabel
+                    value = if (safTreeLabel.startsWith("App")) "App Folder (deleted on uninstall)" else safTreeLabel
                 ),
                 MenuRowItem(
                     id = "rec_benchmark",
@@ -925,7 +932,7 @@ data class CinemaUiState(
                 ),
                 MenuRowItem(
                     id = "mon_rec709",
-                    label = "Monitor as Rec.709",
+                    label = "Normal Contrast Preview (Rec.709)",
                     value = if (monitorAsRec709) "ON" else "OFF",
                     enabled = previewCurve != PreviewCurve.REC709,
                     disabledReason = "Already monitoring in Rec.709"
@@ -981,7 +988,7 @@ data class CinemaUiState(
                 ),
                 MenuRowItem(
                     id = "mon_clean",
-                    label = "Clean Feed",
+                    label = "Hide HUD Overlays (Clean Feed)",
                     value = if (cleanFeedEnabled) "ON" else "OFF"
                 )
             )

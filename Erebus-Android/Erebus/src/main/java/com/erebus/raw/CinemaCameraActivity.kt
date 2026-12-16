@@ -124,6 +124,7 @@ import com.erebus.raw.cinema.ParameterTile
 import com.erebus.raw.cinema.PhotoFilterCatalog
 import com.erebus.raw.cinema.PhotoFilterSpec
 import com.erebus.raw.cinema.PhotoMergeFrames
+import com.erebus.raw.cinema.PhotoOutputFormat
 import com.erebus.raw.cinema.PhotoResolutionMode
 import com.erebus.raw.cinema.PhotoSuperResMath
 import com.erebus.raw.cinema.PreviewCurve
@@ -193,6 +194,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         private const val KEY_CROP_BURN = "crop_burn_v2"
         private const val KEY_PHOTO_BURST = "photo_burst_count"
         private const val KEY_PHOTO_TIMER = "photo_timer_sec"
+        private const val KEY_PHOTO_OUTPUT_FORMAT = "photo_output_format"
         private const val KEY_PHOTO_RES_MODE = "photo_res_mode"
         private const val KEY_PHOTO_MERGE_FRAMES = "photo_merge_frames"
         private const val KEY_PHOTO_MERGE_SCALE = "photo_merge_scale"
@@ -782,6 +784,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         val memTotalMb = memInfo.totalMem / (1024.0 * 1024.0)
         val memAvailMb = memInfo.availMem / (1024.0 * 1024.0)
         val safeMaxScale = PhotoSuperResMath.computeSafeMaxSuperResScale(memTotalMb, memAvailMb)
+        val savedPhotoFmt = PhotoOutputFormat.fromId(prefs.getString(KEY_PHOTO_OUTPUT_FORMAT, PhotoOutputFormat.RAW.id))
         val savedResMode = PhotoResolutionMode.entries.firstOrNull {
             it.name == prefs.getString(KEY_PHOTO_RES_MODE, PhotoResolutionMode.SINGLE_12MP.name)
         } ?: PhotoResolutionMode.SINGLE_12MP
@@ -828,6 +831,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             orientationLabel = if (orientLocked) currentScreenOrientation().name else "AUTO",
             photoBurstCount = savedBurst,
             photoTimerSec = savedTimer,
+            photoOutputFormat = savedPhotoFmt,
             photoResolutionMode = savedResMode,
             photoMergeFrames = savedMergeFrames,
             photoMergeScale = savedMergeScale,
@@ -939,6 +943,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             }
             .putBoolean(KEY_PHOTO_FILTER_ENABLED, uiState.photoFilterEnabled)
             .putString(KEY_PHOTO_FILTER_ID, uiState.selectedPhotoFilterId)
+            .putString(KEY_PHOTO_OUTPUT_FORMAT, uiState.photoOutputFormat.id)
             .putString(KEY_PHOTO_RES_MODE, uiState.photoResolutionMode.name)
             .putString(KEY_PHOTO_MERGE_FRAMES, uiState.photoMergeFrames.name)
             .putInt(KEY_PHOTO_MERGE_SCALE, uiState.photoMergeScale)
@@ -1318,6 +1323,14 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
 
         lastClipBtn.setOnClickListener {
+            if (uiState.isRecording) {
+                showBanner("Stop recording before opening Clips")
+                return@setOnClickListener
+            }
+            if (uiState.photoCapturing) {
+                showBanner("Wait for photo capture to finish")
+                return@setOnClickListener
+            }
             soundFx.playTick(lastClipBtn)
             startActivity(Intent(this, ConvertVideoActivity::class.java))
         }
@@ -2222,7 +2235,17 @@ class CinemaCameraActivity : AppCompatActivity(),
                             togglePhotoTimer()
                             populateFormatStrip(FormatChipKind.RESOLUTION)
                         }
-                        formatStripCaptionText.text = "${uiState.formatSensorResolutionText()} · Single RAW"
+                        formatStripSubContainer.visibility = View.VISIBLE
+                        formatStripSizeScroll.visibility = View.GONE
+                        PhotoOutputFormat.entries.forEach { outFmt ->
+                            addPillTo(formatStripFramesRow, outFmt.label, uiState.photoOutputFormat == outFmt) {
+                                uiState = uiState.copy(photoOutputFormat = outFmt)
+                                persistMonitoringPrefs()
+                                renderState()
+                                populateFormatStrip(FormatChipKind.RESOLUTION)
+                            }
+                        }
+                        formatStripCaptionText.text = "${uiState.formatSensorResolutionText()} · ${uiState.photoOutputFormat.label}"
                     } else {
                         formatStripSubContainer.visibility = View.VISIBLE
                         formatStripSizeScroll.visibility = View.VISIBLE
@@ -2259,6 +2282,14 @@ class CinemaCameraActivity : AppCompatActivity(),
                         ) {
                             togglePhotoTimer()
                             populateFormatStrip(FormatChipKind.RESOLUTION)
+                        }
+                        PhotoOutputFormat.entries.forEach { outFmt ->
+                            addPillTo(formatStripSizeRow, outFmt.label, uiState.photoOutputFormat == outFmt) {
+                                uiState = uiState.copy(photoOutputFormat = outFmt)
+                                persistMonitoringPrefs()
+                                renderState()
+                                populateFormatStrip(FormatChipKind.RESOLUTION)
+                            }
                         }
                         PhotoMergeFrames.entries.forEach { fm ->
                             val lbl = if (fm.fixedCount > 0) "${fm.label} (${fm.fixedCount})" else fm.label
@@ -2330,7 +2361,12 @@ class CinemaCameraActivity : AppCompatActivity(),
                     val aspectStr = uiState.logVideoResolution.let {
                         if (it == LogVideoResolution.FULL_SENSOR) "Full sensor (no crop)" else it.label
                     }
-                    formatStripCaptionText.text = "$aspectStr · ${uiState.logVideoCodec.label} ${uiState.logVideoBitDepth}-bit · ${uiState.logVideoBitrate.label}"
+                    val profileModeStr = if (uiState.previewCurve == PreviewCurve.REC709) {
+                        "Standard Rec.709 MP4"
+                    } else {
+                        uiState.previewCurve.label
+                    }
+                    formatStripCaptionText.text = "$aspectStr · $profileModeStr · ${uiState.logVideoCodec.label} ${uiState.logVideoBitDepth}-bit"
                     return
                 }
 
@@ -3477,6 +3513,14 @@ class CinemaCameraActivity : AppCompatActivity(),
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (uiState.isRecording) {
+                    showBanner("Stop recording before leaving camera")
+                    return
+                }
+                if (uiState.photoCapturing) {
+                    showBanner("Wait for photo capture to finish")
+                    return
+                }
                 if (uiState.cleanFeedEnabled) {
                     uiState = uiState.copy(cleanFeedEnabled = false)
                     pushGlMonitoringState()
@@ -4264,6 +4308,12 @@ class CinemaCameraActivity : AppCompatActivity(),
                 persistMonitoringPrefs()
                 syncCinemaSnapshotToNative(uiState)
             }
+            "cam_photo_format" -> {
+                val values = PhotoOutputFormat.entries
+                val next = values[(values.indexOf(uiState.photoOutputFormat) + 1) % values.size]
+                uiState = uiState.copy(photoOutputFormat = next)
+                persistMonitoringPrefs()
+            }
             "cam_photo_burst" -> cyclePhotoBurstCount()
             "cam_photo_timer" -> togglePhotoTimer()
             "cam_log_encoder" -> {
@@ -4356,12 +4406,24 @@ class CinemaCameraActivity : AppCompatActivity(),
             "rec_compression" -> {
                 val next = !uiState.losslessCompression
                 runCatching { nativeCamera?.setVideoLosslessCompression(next) }
-                uiState = uiState.copy(losslessCompression = next)
+                val syncedTier = when {
+                    uiState.binEnabled -> RawQualityTier.LOW
+                    next -> RawQualityTier.MEDIUM
+                    else -> RawQualityTier.HIGH
+                }
+                uiState = uiState.copy(losslessCompression = next, rawQualityTier = syncedTier)
+                persistMonitoringPrefs()
             }
             "rec_bin" -> {
                 val next = !uiState.binEnabled
                 runCatching { nativeCamera?.setVideoBin(next) }
-                uiState = uiState.copy(binEnabled = next)
+                val syncedTier = when {
+                    next -> RawQualityTier.LOW
+                    uiState.losslessCompression -> RawQualityTier.MEDIUM
+                    else -> RawQualityTier.HIGH
+                }
+                uiState = uiState.copy(binEnabled = next, rawQualityTier = syncedTier)
+                persistMonitoringPrefs()
             }
             "rec_50hz_flicker" -> {
                 uiState = uiState.copy(antiFlicker50HzEnabled = !uiState.antiFlicker50HzEnabled)
@@ -4484,7 +4546,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             height = uiState.height,
             bitsPerPixel = uiState.bitsPerPixel,
             fps = uiState.fps,
-            compressionFactor = if (uiState.losslessCompression) 0.55 else 1.0
+            compressionFactor = if (uiState.losslessCompression) 0.55 else 1.0,
+            safTreeUri = safTreeUri
         )
         if (check.status == CheckStatus.BLOCKED) {
             val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
@@ -4654,7 +4717,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             height = uiState.height,
             bitsPerPixel = if (reqBitDepth >= 10) 2 else 1,
             fps = uiState.fps,
-            compressionFactor = 0.25
+            compressionFactor = 0.25,
+            safTreeUri = safTreeUri
         )
         if (check.status == CheckStatus.BLOCKED) {
             val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
@@ -4836,7 +4900,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 startMonoNs = startResult.startMonoNs,
                 targetFps = ExposureMath.exactFpsValue(uiState.fps),
                 bitDepth = startResult.bitDepth,
-                onFrameEncoded = {}
+                onFrameEncoded = { recorder.noteFrameSubmitted() }
             ),
             glSurfaceView
         )
@@ -4953,6 +5017,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         val enableCompression = false
         val applyFilmFilter = uiState.photoFilterEnabled
         val filterSpec = PhotoFilterCatalog.findById(uiState.selectedPhotoFilterId)
+        val outFormat = uiState.photoOutputFormat
         syncOrientationToCamera()
         syncCinemaSnapshotToNative(uiState)
         val screenOrient = currentScreenOrientation()
@@ -4966,50 +5031,64 @@ class CinemaCameraActivity : AppCompatActivity(),
             for (shotIdx in 0 until burstCount) {
                 if (isActivityStoppedOrDead()) break
                 val useLut = applyFilmFilter && loadedLut != null
-                val filename = if (useLut) {
+                val dngFilename = if (useLut) {
                     PhotoMediaStoreHelper.photoFilteredDngFilename(baseName, filterSpec.id, shotIdx, burstCount)
                 } else {
                     PhotoMediaStoreHelper.photoFilename(baseName, shotIdx, burstCount)
                 }
+                val jpgFilename = PhotoMediaStoreHelper.photoJpegFilename(dngFilename)
                 val orientDeg = when (screenOrient) {
                     NativeCameraBuffer.ScreenOrientation.PORTRAIT -> 90
                     NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT -> 270
                     NativeCameraBuffer.ScreenOrientation.REVERSE_LANDSCAPE -> 180
                     NativeCameraBuffer.ScreenOrientation.LANDSCAPE -> 0
                 }
-                val pending = PhotoMediaStoreHelper.createPendingDng(this, filename, orientDeg)
-                if (pending == null) {
-                    ErebusLogger.e(TAG, "Failed creating MediaStore entry for $filename")
+                val pendingDng = if (outFormat.savesDng) {
+                    PhotoMediaStoreHelper.createPendingDng(this, dngFilename, orientDeg)
+                } else null
+                val pendingJpg = if (outFormat.savesJpeg) {
+                    PhotoMediaStoreHelper.createPendingJpeg(this, jpgFilename, orientDeg)
+                } else null
+                if ((outFormat.savesDng && pendingDng == null) || (outFormat.savesJpeg && pendingJpg == null)) {
+                    pendingDng?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    pendingJpg?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    ErebusLogger.e(TAG, "Failed creating MediaStore entry for $dngFilename")
                     continue
                 }
-                val rawFd = pending.pfd.detachFd()
+                val rawFd = pendingDng?.pfd?.detachFd() ?: -1
+                val jpgFd = pendingJpg?.pfd?.detachFd() ?: -1
 
                 val ok = runCatching {
-                    if (useLut) {
-                        cam.capturePhotoDngWithLutToFd(
-                            rawFd,
-                            screenOrient,
-                            enableCompression,
-                            filterSpec.inputCurve.id,
-                            filterSpec.outputIsWorkingSpace,
-                            PhotoFilterCatalog.rec709ToTargetMatrix(filterSpec),
-                            PhotoFilterCatalog.targetToRec709Matrix(filterSpec),
-                            loadedLut!!.size,
-                            loadedLut.data,
-                            loadedLut.domainMin,
-                            loadedLut.domainMax
-                        )
-                    } else {
-                        cam.capturePhotoDngToFd(rawFd, screenOrient, enableCompression)
-                    }
+                    cam.capturePhotoWithOptionsToFds(
+                        rawFd,
+                        jpgFd,
+                        screenOrient,
+                        enableCompression,
+                        useLut,
+                        filterSpec.inputCurve.id,
+                        filterSpec.outputIsWorkingSpace,
+                        PhotoFilterCatalog.rec709ToTargetMatrix(filterSpec),
+                        PhotoFilterCatalog.targetToRec709Matrix(filterSpec),
+                        loadedLut?.size ?: 0,
+                        loadedLut?.data,
+                        loadedLut?.domainMin,
+                        loadedLut?.domainMax
+                    )
                 }.getOrDefault(false)
                 if (ok) {
-                    PhotoMediaStoreHelper.publishPendingDng(this, pending)
-                    savedNames.add(filename)
-                    ErebusLogger.i(TAG, "Saved single RAW DNG (lut=$useLut) to Pictures/Erebus/$filename (orient=$screenOrient)")
+                    pendingDng?.let {
+                        PhotoMediaStoreHelper.publishPendingDng(this, it)
+                        savedNames.add(dngFilename)
+                    }
+                    pendingJpg?.let {
+                        PhotoMediaStoreHelper.publishPendingDng(this, it)
+                        if (!outFormat.savesDng) savedNames.add(jpgFilename)
+                    }
+                    ErebusLogger.i(TAG, "Saved photo ($outFormat, lut=$useLut) to Pictures/Erebus/$dngFilename (orient=$screenOrient)")
                 } else {
-                    PhotoMediaStoreHelper.abortPendingDng(this, pending)
-                    ErebusLogger.e(TAG, "Native DNG capture failed for $filename")
+                    pendingDng?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    pendingJpg?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    ErebusLogger.e(TAG, "Native photo capture failed for $dngFilename")
                 }
             }
             postToMainIfAlive {
@@ -5516,15 +5595,21 @@ class CinemaCameraActivity : AppCompatActivity(),
     private fun pollRecordingStats() {
         if (uiState.activeRecordingMode == CaptureMode.LOG_VIDEO) {
             val encFrames = logVideoRecorder?.encodedFrameCount() ?: uiState.recordedFrames
+            val droppedLog = logVideoRecorder?.droppedFrameCount() ?: 0
             val elapsedSec = ((System.currentTimeMillis() - recordStartWallMs) / 1000.0).coerceAtLeast(0.25)
             val measuredFps = (encFrames / elapsedSec).toFloat()
             uiState = uiState.copy(
                 recordedFrames = encFrames,
                 writtenFps = measuredFps,
-                droppedFrames = 0,
+                droppedFrames = droppedLog,
                 bufferFillRatio = 0f
             )
             renderState()
+            if (logVideoRecorder?.hasWriteError() == true && uiState.isRecording) {
+                ErebusLogger.e(TAG, "LOG VIDEO muxer write error — stopping recording safely")
+                stopRecordingSession(reason = "Storage full or write error — clip saved safely")
+                return
+            }
         } else {
             val stats = runCatching { nativeCamera?.videoRecordingStats }.getOrNull() ?: return
             val elapsedSec = (System.currentTimeMillis() - recordStartWallMs) / 1000.0
@@ -5540,6 +5625,11 @@ class CinemaCameraActivity : AppCompatActivity(),
                 bufferFillRatio = stats.memoryUse
             )
             renderState()
+            if (stats.writeError && uiState.isRecording) {
+                ErebusLogger.e(TAG, "Stream write error detected — stopping recording safely")
+                stopRecordingSession(reason = "Storage full or write error — clip saved safely")
+                return
+            }
         }
         val now = System.currentTimeMillis()
         if (now - lastTelemetryBgMs >= 2000L) {
@@ -5555,6 +5645,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         val bppSnapshot = uiState.bitsPerPixel
         val fpsSnapshot = uiState.fps
         val compSnapshot = if (uiState.losslessCompression) 0.55 else 1.0
+        val activeSafTree = safTreeUri
         runInBackground {
             val check = PreRecordChecker.runLiveCheck(
                 context = this,
@@ -5564,7 +5655,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                 bitsPerPixel = bppSnapshot,
                 fps = fpsSnapshot,
                 compressionFactor = compSnapshot,
-                runWriteBenchmark = runDiskBenchmark
+                runWriteBenchmark = runDiskBenchmark,
+                safTreeUri = activeSafTree
             )
             postToMainIfAlive {
                 uiState = uiState.copy(
@@ -5574,6 +5666,11 @@ class CinemaCameraActivity : AppCompatActivity(),
                     batteryTempC = check.batteryTempC,
                     thermalStatusLabel = check.thermalStatusLabel
                 )
+                if (uiState.isRecording && (check.freeBytes in 1L..(384L * 1024L * 1024L) || check.remainingSeconds in 1L..5L)) {
+                    ErebusLogger.w(TAG, "Low storage (${check.freeBytes / (1024 * 1024)} MiB, ${check.remainingSeconds}s) — auto-stopping safely")
+                    stopRecordingSession(reason = "Low storage — recording stopped & saved safely")
+                    return@postToMainIfAlive
+                }
                 evaluateThermalBatteryGuards()
                 renderState()
             }

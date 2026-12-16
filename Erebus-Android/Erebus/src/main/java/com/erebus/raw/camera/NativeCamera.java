@@ -372,6 +372,27 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
                 lutSize, lutRgbData, domainMin3, domainMax3);
     }
 
+    public boolean capturePhotoWithOptionsToFds(
+            int dngFd,
+            int jpegFd,
+            NativeCameraBuffer.ScreenOrientation orientation,
+            boolean enableCompression,
+            boolean useLut,
+            int curveMode,
+            boolean monitorAsRec709,
+            float[] rec709ToTarget3x3,
+            float[] targetToRec7093x3,
+            int lutSize,
+            float[] lutRgbData,
+            float[] domainMin3,
+            float[] domainMax3)
+    {
+        return CapturePhotoWithOptionsToFds(
+                dngFd, jpegFd, orientation.value, enableCompression, useLut,
+                curveMode, monitorAsRec709, rec709ToTarget3x3, targetToRec7093x3,
+                lutSize, lutRgbData, domainMin3, domainMax3);
+    }
+
     public boolean probeBurstStatsAndShifts(int frameCount, int timeoutMs, double[] outStats) {
         if (mSessionId <= 0) return false;
         return ProbeBurstStatsAndShifts(frameCount, timeoutMs, outStats);
@@ -834,6 +855,20 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
             int dngFd,
             int screenOrientation,
             boolean enableCompression,
+            int curveMode,
+            boolean monitorAsRec709,
+            float[] rec709ToTarget3x3,
+            float[] targetToRec7093x3,
+            int lutSize,
+            float[] lutRgbData,
+            float[] domainMin3,
+            float[] domainMax3);
+    private native boolean CapturePhotoWithOptionsToFds(
+            int dngFd,
+            int jpegFd,
+            int screenOrientation,
+            boolean enableCompression,
+            boolean useLut,
             int curveMode,
             boolean monitorAsRec709,
             float[] rec709ToTarget3x3,

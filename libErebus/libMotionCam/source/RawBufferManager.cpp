@@ -87,6 +87,10 @@ namespace motioncam {
         return mStreamer ? mStreamer->writtenFrames() : mLastWrittenFrames;
     }
 
+    bool RawBufferManager::hasStreamWriteError() const {
+        return mStreamer ? mStreamer->hasWriteError() : mLastWriteError;
+    }
+
     size_t RawBufferManager::memoryUseBytes() const {
         return mMemoryUseBytes;
     }
@@ -494,6 +498,7 @@ namespace motioncam {
         mConsumerDroppedFrames = 0;
         mLastDroppedFrames = 0;
         mLastWrittenFrames = 0;
+        mLastWriteError = false;
         
         mStreamer->setBin(mBin);
         mStreamer->setLosslessCompression(mLosslessCompression);
@@ -548,6 +553,7 @@ namespace motioncam {
             mStreamer->stop();
             mLastDroppedFrames = mStreamer->droppedFrames();
             mLastWrittenFrames = mStreamer->writtenFrames();
+            mLastWriteError = mStreamer->hasWriteError();
         }
         
         mStreamer = nullptr;

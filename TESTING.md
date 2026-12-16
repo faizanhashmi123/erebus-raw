@@ -1,6 +1,6 @@
 # Erebus RAW — Real-Device Verification Checklist (`TESTING.md`)
 
-This ordered test checklist is designed for first bring-up on a **OnePlus 9R running LineageOS (`arm64-v8a`)** or any other Android device. Because development was performed on macOS without a connected phone, **none of the hardware steps below have run on physical phone silicon yet**. Run these checks in order after installing the signed-debug APK.
+This ordered test checklist targets **OnePlus 9R (`LE2101`, Android 14, `arm64-v8a`)** and other Android devices. Baseline hardware probes, `com.erebus.raw` cold/hot launch, camera-space WB, lens switching, Stage 1 Super-Res burst/shift probes, 10-bit `HEVC Main10` `LOG VIDEO` (24p & 60p), 3-shot burst, and `48 MP+` / `HDR Bracket` captures have been verified on `LE2101`; newly added safety, playback, `RAW+JPEG`/`JPEG`, and `MP4` export checks below mark the remaining real-device validation steps.
 
 ---
 
