@@ -10,6 +10,9 @@
 #include "motioncam/RawEncoder.h"
 
 #include <tinywav.h>
+#include <zstd.h>
+#include <algorithm>
+#include <cstring>
 #include <memory>
 
 #if defined(__APPLE__) || defined(__ANDROID__) || defined(__linux__)
@@ -31,6 +34,7 @@ namespace motioncam {
         mCropRectWidth(0),
         mCropRectHeight(0),
         mBin(false),
+        mLosslessCompression(true),
         mWrittenFrames(0),
         mAcceptedFrames(0),
         mWrittenBytes(0),
@@ -183,6 +187,10 @@ namespace motioncam {
         mBin = bin;
     }
 
+    void RawBufferStreamer::setLosslessCompression(bool lossless) {
+        mLosslessCompression = lossless;
+    }
+
     static void resolveAlignedCropBounds(
         const int bufW,
         const int bufH,
@@ -305,7 +313,23 @@ namespace motioncam {
             mCropWidth, mCropHeight,
             mCropRectLeft, mCropRectTop, mCropRectWidth, mCropRectHeight,
             xstart, ystart, croppedWidth, croppedHeight, explicitRegion);
-        const int xend = xstart + croppedWidth;
+
+        if (buffer.pixelFormat == PixelFormat::RAW10) {
+            xstart &= ~3;
+            croppedWidth = std::min(croppedWidth, buffer.width - xstart) & ~3;
+        } else if (buffer.pixelFormat == PixelFormat::RAW12) {
+            xstart &= ~1;
+            croppedWidth = std::min(croppedWidth, buffer.width - xstart) & ~1;
+        } else {
+            croppedWidth = std::min(croppedWidth, buffer.width - xstart) & ~1;
+        }
+        croppedHeight = std::min(croppedHeight, buffer.height - ystart) & ~1;
+
+        if (croppedWidth <= 0 || croppedHeight <= 0) {
+            buffer.data->setValidRange(0, 0);
+            return;
+        }
+
         const int yend = ystart + croppedHeight;
         if (explicitRegion) {
             buffer.metadata.exportCropLeft = 0;
@@ -315,45 +339,63 @@ namespace motioncam {
             buffer.metadata.exportBurnCrop = false;
         }
 
-        auto data = buffer.data->lock(true);
-        
-        size_t end = 0;
-        bool isCompressed = true;
-        CompressionType compressionType = CompressionType::MOTIONCAM;
-        
-        if(buffer.pixelFormat == PixelFormat::RAW10) {
-            end = encoder::encode(data, encoder::ANDROID_RAW10, xstart, xend, ystart, yend, buffer.rowStride);
-        }
-        else if(buffer.pixelFormat == PixelFormat::RAW12) {
-            end = encoder::encode(data, encoder::ANDROID_RAW12, xstart, xend, ystart, yend, buffer.rowStride);
-        }
-        else if(buffer.pixelFormat == PixelFormat::RAW16) {
-            // Prebuilt libmotioncam-encoder's RAW16 path corrupts AIMAGE_FORMAT_RAW16 frames;
-            // compact cropped RAW16 rows tightly and store UNCOMPRESSED (supported natively by RawContainer).
-            for(int y = ystart; y < yend; ++y) {
-                const auto* srcRow = reinterpret_cast<const uint16_t*>(data + static_cast<size_t>(y) * buffer.rowStride) + xstart;
-                auto* dstRow = reinterpret_cast<uint16_t*>(data) + static_cast<size_t>(y - ystart) * croppedWidth;
-                if(dstRow != srcRow) {
-                    for(int x = 0; x < croppedWidth; ++x) {
-                        dstRow[x] = srcRow[x];
-                    }
-                }
-            }
-            end = static_cast<size_t>(croppedWidth) * static_cast<size_t>(croppedHeight) * 2u;
-            isCompressed = false;
-            compressionType = CompressionType::UNCOMPRESSED;
-        }
-        else {
-            // Not supported
-            buffer.data->unlock();
+        size_t srcRowOffset = 0;
+        size_t packedRowStride = 0;
+        if (buffer.pixelFormat == PixelFormat::RAW10) {
+            srcRowOffset = (static_cast<size_t>(xstart) / 4u) * 5u;
+            packedRowStride = (static_cast<size_t>(croppedWidth) / 4u) * 5u;
+        } else if (buffer.pixelFormat == PixelFormat::RAW12) {
+            srcRowOffset = (static_cast<size_t>(xstart) / 2u) * 3u;
+            packedRowStride = (static_cast<size_t>(croppedWidth) / 2u) * 3u;
+        } else if (buffer.pixelFormat == PixelFormat::RAW16) {
+            srcRowOffset = static_cast<size_t>(xstart) * 2u;
+            packedRowStride = static_cast<size_t>(croppedWidth) * 2u;
+        } else {
             return;
+        }
+
+        const size_t rawBytes = packedRowStride * static_cast<size_t>(croppedHeight);
+        const size_t bufferCapacity = buffer.data->len();
+        if (rawBytes == 0 || rawBytes > bufferCapacity || static_cast<size_t>(buffer.rowStride) < srcRowOffset + packedRowStride) {
+            buffer.data->setValidRange(0, 0);
+            return;
+        }
+
+        auto* data = buffer.data->lock(true);
+        // Never invoke prebuilt libmotioncam-encoder::encode() for full-resolution frames:
+        // its in-place encoder corrupts Camera2 RAW10/RAW12/RAW16 payloads into black/zero frames.
+        // Instead compact cropped rows into native packed layout, and optionally compress with ZSTD.
+        for (int y = ystart; y < yend; ++y) {
+            const uint8_t* srcRow = data + static_cast<size_t>(y) * static_cast<size_t>(buffer.rowStride) + srcRowOffset;
+            uint8_t* dstRow = data + static_cast<size_t>(y - ystart) * packedRowStride;
+            if (dstRow != srcRow) {
+                std::memmove(dstRow, srcRow, packedRowStride);
+            }
+        }
+
+        size_t end = rawBytes;
+        bool isCompressed = false;
+        CompressionType compressionType = CompressionType::UNCOMPRESSED;
+
+        if (mLosslessCompression) {
+            thread_local std::vector<uint8_t> compressedScratch;
+            const size_t bound = ZSTD_compressBound(rawBytes);
+            if (compressedScratch.size() < bound) {
+                compressedScratch.resize(bound);
+            }
+            const size_t cSize = ZSTD_compress(compressedScratch.data(), bound, data, rawBytes, 1);
+            if (!ZSTD_isError(cSize) && cSize > 0 && cSize < rawBytes && cSize <= bufferCapacity) {
+                std::memcpy(data, compressedScratch.data(), cSize);
+                end = cSize;
+                isCompressed = true;
+                compressionType = CompressionType::ZSTD;
+            }
         }
 
         buffer.data->unlock();
 
-        // Update buffer
-        buffer.pixelFormat = PixelFormat::RAW16;
-        buffer.rowStride = croppedWidth*2;
+        // Update buffer metadata while keeping native bit packing intact.
+        buffer.rowStride = static_cast<int>(packedRowStride);
         buffer.width = croppedWidth;
         buffer.height = croppedHeight;
         buffer.isCompressed = isCompressed;

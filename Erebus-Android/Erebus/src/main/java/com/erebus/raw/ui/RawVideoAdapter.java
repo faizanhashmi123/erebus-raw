@@ -251,8 +251,13 @@ public class RawVideoAdapter extends RecyclerView.Adapter<RawVideoAdapter.ViewHo
         }
 
         boolean isSelected = mSelectionMode && mSelectedNames.contains(entry.getName());
-        viewHolder.root.setBackgroundResource(isSelected ? R.drawable.bg_erebus_card_amber : R.drawable.bg_erebus_card);
-        viewHolder.clipThumbnail.setAlpha(mSelectionMode && !isSelected ? 0.55f : 1.0f);
+        viewHolder.root.setBackgroundResource(R.drawable.bg_erebus_card);
+        viewHolder.root.setForeground(isSelected
+                ? ContextCompat.getDrawable(mContext, R.drawable.bg_clip_selected_border)
+                : null);
+        float dimAlpha = (mSelectionMode && !isSelected) ? 0.45f : 1.0f;
+        viewHolder.clipThumbnail.setAlpha(dimAlpha);
+        viewHolder.clipThumbPlaceholder.setAlpha(dimAlpha);
 
         viewHolder.root.setOnClickListener(v -> {
             if (mSelectionMode) {

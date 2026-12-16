@@ -34,6 +34,7 @@ namespace motioncam {
         void setCropAmount(int width, int height);
         void setCropRegion(int left, int top, int width, int height);
         void setBin(bool bin);
+        void setLosslessCompression(bool lossless);
         bool isRunning() const;
         float estimateFps() const;
         size_t writenOutputBytes() const;
@@ -63,6 +64,7 @@ namespace motioncam {
         int mCropRectWidth;
         int mCropRectHeight;
         bool mBin;
+        bool mLosslessCompression;
         
         std::atomic<bool> mRunning;
         std::atomic<bool> mProcessingRunning;

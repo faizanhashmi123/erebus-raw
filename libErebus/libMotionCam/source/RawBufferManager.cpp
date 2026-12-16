@@ -20,6 +20,7 @@ namespace motioncam {
         mCropRectWidth(0),
         mCropRectHeight(0),
         mBin(false),
+        mLosslessCompression(true),
         mMemoryUseBytes(0),
         mNumBuffers(0),
         mConsumerDroppedFrames(0),
@@ -495,6 +496,7 @@ namespace motioncam {
         mLastWrittenFrames = 0;
         
         mStreamer->setBin(mBin);
+        mStreamer->setLosslessCompression(mLosslessCompression);
         mStreamer->setCropAmount(mHorizontalCrop, mVerticalCrop);
         mStreamer->setCropRegion(mCropRectLeft, mCropRectTop, mCropRectWidth, mCropRectHeight);
         mStreamer->start(fds, audioFd, audioInterface, numThreads, metadata, extraData);
@@ -520,6 +522,12 @@ namespace motioncam {
         Lock lock(mMutex, "setVideoBin()");
         
         mBin = bin;
+    }
+
+    void RawBufferManager::setVideoLosslessCompression(bool lossless) {
+        Lock lock(mMutex, "setVideoLosslessCompression()");
+
+        mLosslessCompression = lossless;
     }
 
     float RawBufferManager::bufferSpaceUse() {

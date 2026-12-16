@@ -558,6 +558,10 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
         SetVideoBin(bin);
     }
 
+    public void setVideoLosslessCompression(boolean lossless) {
+        SetVideoLosslessCompression(lossless);
+    }
+
     public void setVideoCropPercentage(int horizontal, int vertical) {
         SetVideoCropPercentage(horizontal, vertical);
     }
@@ -812,6 +816,7 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
     private native void SetVideoCropRegion(int left, int top, int width, int height);
     private native VideoRecordingStats GetVideoRecordingStats();
     private native void SetVideoBin(boolean bin);
+    private native void SetVideoLosslessCompression(boolean lossless);
 
     private native void AdjustMemoryUse(long maxUseBytes);
 

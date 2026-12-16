@@ -1322,6 +1322,11 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_SetVideoBin(JNIEn
 }
 
 extern "C"
+JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_SetVideoLosslessCompression(JNIEnv *env, jobject thiz, jboolean lossless) {
+    RawBufferManager::get().setVideoLosslessCompression(lossless);
+}
+
+extern "C"
 JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_CapturePhotoDngToFd(
         JNIEnv *env,
         jobject thiz,

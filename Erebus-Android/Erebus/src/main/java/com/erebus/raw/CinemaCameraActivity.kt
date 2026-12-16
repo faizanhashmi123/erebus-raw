@@ -2341,7 +2341,10 @@ class CinemaCameraActivity : AppCompatActivity(),
                         addStripPill(tier.label, uiState.rawQualityTier == tier) {
                             val lossless = tier != RawQualityTier.HIGH
                             val bin = tier == RawQualityTier.LOW
-                            runCatching { nativeCamera?.setVideoBin(bin) }
+                            runCatching {
+                                nativeCamera?.setVideoBin(bin)
+                                nativeCamera?.setVideoLosslessCompression(lossless)
+                            }
                             uiState = uiState.copy(
                                 rawQualityTier = tier,
                                 losslessCompression = lossless,
@@ -4350,7 +4353,11 @@ class CinemaCameraActivity : AppCompatActivity(),
                 uiState = uiState.copy(monitorAsRec709 = !uiState.monitorAsRec709)
                 persistMonitoringPrefs()
             }
-            "rec_compression" -> uiState = uiState.copy(losslessCompression = !uiState.losslessCompression)
+            "rec_compression" -> {
+                val next = !uiState.losslessCompression
+                runCatching { nativeCamera?.setVideoLosslessCompression(next) }
+                uiState = uiState.copy(losslessCompression = next)
+            }
             "rec_bin" -> {
                 val next = !uiState.binEnabled
                 runCatching { nativeCamera?.setVideoBin(next) }
@@ -4535,6 +4542,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             resolvedAsShotOverride = resolvedAutoAsShot
         )
         runCatching {
+            cam.setVideoBin(uiState.binEnabled)
+            cam.setVideoLosslessCompression(uiState.losslessCompression)
             if (cropContainer) {
                 cam.setVideoCropRegion(recCrop.left and 3.inv(), recCrop.top and 1.inv(), streamW, streamH)
             } else {
@@ -5781,7 +5790,10 @@ class CinemaCameraActivity : AppCompatActivity(),
                 val chosen = items[which]
                 val lossless = chosen != RawQualityTier.HIGH
                 val bin = chosen == RawQualityTier.LOW
-                runCatching { nativeCamera?.setVideoBin(bin) }
+                runCatching {
+                    nativeCamera?.setVideoBin(bin)
+                    nativeCamera?.setVideoLosslessCompression(lossless)
+                }
                 uiState = uiState.copy(rawQualityTier = chosen, losslessCompression = lossless, binEnabled = bin)
                 persistMonitoringPrefs()
                 renderState()
@@ -5905,6 +5917,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         runCatching {
             nativeCamera?.setOIS(uiState.oisEnabled)
             nativeCamera?.setVideoBin(uiState.binEnabled)
+            nativeCamera?.setVideoLosslessCompression(uiState.losslessCompression)
             nativeCamera?.activateCameraSettings()
         }
         if (uiState.lutEnabled && uiState.lutName.contains("Bleach", ignoreCase = true)) {

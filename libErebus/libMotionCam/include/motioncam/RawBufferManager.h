@@ -88,6 +88,7 @@ namespace motioncam {
         void setCropAmount(int horizontal, int vertical);
         void setCropRegion(int left, int top, int width, int height);
         void setVideoBin(bool bin);
+        void setVideoLosslessCompression(bool lossless);
         void endStreaming();
         float bufferSpaceUse();
         
@@ -101,6 +102,7 @@ namespace motioncam {
         int mCropRectWidth;
         int mCropRectHeight;
         bool mBin;
+        bool mLosslessCompression;
 
         std::atomic<size_t> mMemoryUseBytes;
         std::atomic<int> mNumBuffers;

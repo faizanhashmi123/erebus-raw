@@ -1411,6 +1411,85 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
               << ") & true Bayer DNG with LookTable + JPEG preview verified.\n";
 }
 
+void testRawVideoHighMediumTiersNonBlack(const std::string& outDir) {
+    std::cout << "[TEST] RAW VIDEO High (Uncompressed) & Medium (ZSTD Lossless) RAW10/RAW16 non-black round-trip...\n";
+
+    for (auto fmt : {motioncam::PixelFormat::RAW10, motioncam::PixelFormat::RAW16}) {
+        const std::string fmtTag = (fmt == motioncam::PixelFormat::RAW10) ? "raw10" : "raw16";
+        std::vector<uint16_t> highPixels;
+        std::vector<uint16_t> mediumPixels;
+
+        for (bool lossless : {false, true}) {
+            const std::string tierTag = lossless ? "medium_zstd" : "high_uncompressed";
+            motioncam::FakeCameraConfig cfg;
+            cfg.width = 320;
+            cfg.height = 240;
+            cfg.fps = 24.0;
+            cfg.pixelFormat = fmt;
+            cfg.whiteLevel = (fmt == motioncam::PixelFormat::RAW10) ? 1023 : 65535;
+            motioncam::FakeCameraSource src(cfg);
+            const auto camMeta = src.buildCameraMetadata();
+
+            const std::string clipPath = outDir + "/video_" + fmtTag + "_" + tierTag + ".container";
+            int fd = ::open(clipPath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            EREBUS_REQUIRE(fd >= 0);
+
+            motioncam::RawBufferStreamer streamer;
+            streamer.setBin(false);
+            streamer.setLosslessCompression(lossless);
+            streamer.start({fd}, -1, nullptr, 1, camMeta, json11::Json::object{});
+            for (int i = 0; i < 4; ++i) {
+                streamer.add(src.generateFrame(i));
+            }
+            streamer.stop();
+
+            auto container = motioncam::RawContainer::Open(clipPath);
+            EREBUS_REQUIRE(container != nullptr);
+            auto frames = container->getFrames();
+            EREBUS_REQUIRE(frames.size() == 4);
+
+            auto f0 = container->loadFrame(frames[0]);
+            EREBUS_REQUIRE(f0 != nullptr);
+            EREBUS_REQUIRE(f0->width == 320 && f0->height == 240);
+            EREBUS_REQUIRE(f0->pixelFormat == fmt);
+            EREBUS_REQUIRE(!f0->isBinned);
+            if (!lossless) {
+                EREBUS_REQUIRE(f0->compressionType == motioncam::CompressionType::UNCOMPRESSED);
+            } else {
+                EREBUS_REQUIRE(f0->compressionType == motioncam::CompressionType::ZSTD);
+            }
+
+            // Fast preview must produce bright non-black RGB frames (regression check for black video bug).
+            auto preview = motioncam::ImageProcessor::createFastPreview(*f0, 4, 4, camMeta);
+            EREBUS_REQUIRE(preview.width() > 0 && preview.height() > 0);
+            double rgbSum = 0.0;
+            size_t count = 0;
+            for (int py = 0; py < preview.height(); ++py) {
+                for (int px = 0; px < preview.width(); ++px) {
+                    rgbSum += preview(px, py, 0) + preview(px, py, 1) + preview(px, py, 2);
+                    count += 3;
+                }
+            }
+            const double meanLuma = rgbSum / static_cast<double>(count);
+            EREBUS_REQUIRE(meanLuma > 25.0);
+
+            std::vector<uint16_t> unpacked;
+            motioncam::FakeCameraSource::unpackBayerToU16(*f0, unpacked);
+            if (!lossless) {
+                highPixels = std::move(unpacked);
+            } else {
+                mediumPixels = std::move(unpacked);
+            }
+        }
+
+        // Lossless Medium (ZSTD) must decode bit-identically to Uncompressed High.
+        EREBUS_REQUIRE(highPixels.size() == mediumPixels.size() && !highPixels.empty());
+        EREBUS_REQUIRE(highPixels == mediumPixels);
+    }
+
+    std::cout << "[PASS] RAW VIDEO High (Uncompressed) & Medium (ZSTD Lossless) non-black & bit-identical.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1432,6 +1511,7 @@ int main(int argc, char** argv) {
     testKelvinNeutralRoundTripRealMatrices();
     testSuperResBurstAndGhostRejection(outDir);
     testHdrBracketAndLutBayerDng(outDir);
+    testRawVideoHighMediumTiersNonBlack(outDir);
 
     std::cout << "ALL_HOST_CPP_TESTS_PASSED\n";
     return 0;

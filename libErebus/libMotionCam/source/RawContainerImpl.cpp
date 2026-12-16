@@ -5,6 +5,7 @@
 #include "motioncam/Util.h"
 #include "motioncam/RawEncoder.h"
 
+#include <zstd.h>
 #include <utility>
 
 #if !defined(_WIN32)
@@ -455,6 +456,30 @@ namespace motioncam {
     }
 
     void RawContainerImpl::uncompressBuffer(std::vector<uint8_t>& compressedBuffer, const std::shared_ptr<RawImageBuffer>& dst) const {
+        if (dst->compressionType == CompressionType::ZSTD) {
+            size_t rowBytes = dst->rowStride > 0
+                ? static_cast<size_t>(dst->rowStride)
+                : static_cast<size_t>(dst->width) * 2u;
+            size_t expectedBytes = rowBytes * static_cast<size_t>(dst->height);
+            const unsigned long long frameSize =
+                ZSTD_getFrameContentSize(compressedBuffer.data(), compressedBuffer.size());
+            if (frameSize != ZSTD_CONTENTSIZE_ERROR && frameSize != ZSTD_CONTENTSIZE_UNKNOWN && frameSize > 0) {
+                expectedBytes = static_cast<size_t>(frameSize);
+            }
+            std::vector<uint8_t> uncompressedBuffer(expectedBytes);
+            const size_t decoded = ZSTD_decompress(
+                uncompressedBuffer.data(),
+                uncompressedBuffer.size(),
+                compressedBuffer.data(),
+                compressedBuffer.size());
+            if (ZSTD_isError(decoded)) {
+                throw IOException(std::string("ZSTD decompression failed: ") + ZSTD_getErrorName(decoded));
+            }
+            uncompressedBuffer.resize(decoded);
+            dst->data->copyHostData(uncompressedBuffer);
+            return;
+        }
+
         std::vector<uint8_t> uncompressedBuffer(2 * dst->width * dst->height);
         
         if(dst->compressionType != CompressionType::MOTIONCAM)
