@@ -171,10 +171,10 @@ class AboutErebusActivity : AppCompatActivity() {
         val items = listOf(
             FeatureGuideItem(
                 iconRes = R.drawable.ic_erebus_aspect,
-                title = "RAW PHOTO & 12 MP+ / 48 MP+ Merge",
+                title = "RAW PHOTO & 12 MP+ Merge",
                 badge = "STILLS",
-                whatItDoes = "Captures uncompressed 16-bit Bayer DNGs, multi-shot bursts, or handheld multi-frame merges (12 MP+ low-noise Bayer or 48 MP+ 2x Linear Super-Resolution).",
-                bestWayToUse = "Use 12 MP for fast single shots; 12 MP+ in low or mixed light; 48 MP+ handheld in good light for maximum texture detail.",
+                whatItDoes = "Captures uncompressed 16-bit Bayer DNGs, multi-shot bursts, or multi-frame 12 MP+ merges (low-noise Bayer & Shasta HDR with Laplacian Fusion).",
+                bestWayToUse = "Use 12 MP for fast single shots, or 12 MP+ (with HDR on) for clean shadows, protected highlights, and natural portraits.",
                 animStyle = 0
             ),
             FeatureGuideItem(

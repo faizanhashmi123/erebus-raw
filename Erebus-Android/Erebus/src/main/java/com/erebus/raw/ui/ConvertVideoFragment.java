@@ -103,6 +103,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     private TextView mFilterAllChip;
     private TextView mFilterRawChip;
     private TextView mFilterLogChip;
+    private TextView mFilterNormalChip;
     private TextView mFilterPhotoChip;
     private String mActiveFilter = "ALL";
 
@@ -207,7 +208,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         String name = file.displayName;
         if (name == null) return false;
         String lower = name.toLowerCase(Locale.ROOT);
-        if (lower.endsWith("_log_pending.mp4")) return false;
+        if (lower.endsWith("_log_pending.mp4") || lower.endsWith("_normal_pending.mp4")) return false;
         return lower.endsWith("zip") || lower.endsWith("container") || lower.endsWith(".mp4");
     }
 
@@ -370,6 +371,9 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
                     if (documentFile.displayName != null
                             && documentFile.displayName.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
                         entry.setIsLogVideo(true);
+                        if (documentFile.displayName.toUpperCase(Locale.ROOT).contains("_NORMAL")) {
+                            entry.setIsNormalVideo(true);
+                        }
                     }
                 } else if (isAudio) {
                     entry.setAudioUri(uri);
@@ -554,6 +558,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         mFilterAllChip = view.findViewById(R.id.filterAllChip);
         mFilterRawChip = view.findViewById(R.id.filterRawChip);
         mFilterLogChip = view.findViewById(R.id.filterLogChip);
+        mFilterNormalChip = view.findViewById(R.id.filterNormalChip);
         mFilterPhotoChip = view.findViewById(R.id.filterPhotoChip);
         mSelectModeChip = view.findViewById(R.id.selectModeChip);
         mMultiSelectBar = view.findViewById(R.id.multiSelectBar);
@@ -638,6 +643,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         mFilterAllChip.setOnClickListener(v -> applyFilter("ALL"));
         mFilterRawChip.setOnClickListener(v -> applyFilter("RAW"));
         mFilterLogChip.setOnClickListener(v -> applyFilter("LOG"));
+        mFilterNormalChip.setOnClickListener(v -> applyFilter("NORMAL"));
         mFilterPhotoChip.setOnClickListener(v -> applyFilter("PHOTO"));
         mSelectModeChip.setOnClickListener(v -> {
             if (mAdapter == null) return;
@@ -766,6 +772,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         styleFilterChip(mFilterAllChip, "ALL".equals(category));
         styleFilterChip(mFilterRawChip, "RAW".equals(category));
         styleFilterChip(mFilterLogChip, "LOG".equals(category));
+        styleFilterChip(mFilterNormalChip, "NORMAL".equals(category));
         styleFilterChip(mFilterPhotoChip, "PHOTO".equals(category));
         if (mAdapter != null) {
             mAdapter.setFilter(category);

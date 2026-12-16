@@ -115,7 +115,9 @@ data class GlMonitoringConfig(
     val oesManualWbDelta: FloatArray = floatArrayOf(1f, 1f, 1f),
     val customRec709ToTarget: FloatArray? = null,
     val colorChroma: Float = 1.0f,
-    val colorShadow: Float = 0.0f
+    val colorShadow: Float = 0.0f,
+    val zoomRatio: Float = 1.0f,
+    val bakeLutInEncoder: Boolean = false
 )
 
 /**
@@ -1109,8 +1111,8 @@ void main() {
 
             GLES30.glUseProgram(encProgram)
             val encodeCfg = cfg.copy(
-                monitorAsRec709 = false,
-                lutEnabled = false,
+                monitorAsRec709 = if (cfg.bakeLutInEncoder) cfg.monitorAsRec709 else false,
+                lutEnabled = if (cfg.bakeLutInEncoder) cfg.lutEnabled else false,
                 falseColourEnabled = false,
                 zebraThresholdPct = 0,
                 focusPeakingLevel = 0,
@@ -1263,8 +1265,11 @@ void main() {
         GLES30.glUniform1i(u.uFalseColourLoc, if (cfg.falseColourEnabled) 1 else 0)
         GLES30.glUniform1f(u.uZebraThresholdLoc, cfg.zebraThresholdPct.toFloat())
         GLES30.glUniform1i(u.uPeakingLevelLoc, cfg.focusPeakingLevel)
-        GLES30.glUniform1f(u.uMagnifyScaleLoc, if (cfg.magnifyEnabled) 4.0f else 1.0f)
-        GLES30.glUniform2f(u.uFocusPivotLoc, cfg.focusPivotX, cfg.focusPivotY)
+        val effZoom = if (cfg.magnifyEnabled) 4.0f else cfg.zoomRatio.coerceIn(1.0f, 5.0f)
+        val pivotX = if (cfg.magnifyEnabled) cfg.focusPivotX else 0.5f
+        val pivotY = if (cfg.magnifyEnabled) cfg.focusPivotY else 0.5f
+        GLES30.glUniform1f(u.uMagnifyScaleLoc, effZoom)
+        GLES30.glUniform2f(u.uFocusPivotLoc, pivotX, pivotY)
         GLES30.glUniform4f(
             u.uCropBoundsLoc,
             cfg.cropNormRect.left,

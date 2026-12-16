@@ -4,7 +4,7 @@
 
 Erebus RAW is an open-source Android RAW cinema and still camera application (GPL-3.0). It supports **RAW PHOTO** (16-bit Bayer DNGs, multi-shot burst, `12 MP+` low-noise merge, `48 MP+` 2× Super-Resolution Linear DNG, and `HDR Bracket` `-2 EV / 0 EV / +2 EV` Linear DNG merge to `Pictures/Erebus`), **RAW VIDEO** (`High` uncompressed, `Medium` lossless, and `Low` 2×2 binned `RAW10`/`RAW12`/`RAW16` with lock-free synced 48 kHz Oboe WAV audio and nanosecond Gyroflow `.gcsv` IMU logs), and **LOG VIDEO** (GPU-graded HEVC 10-bit / 8-bit / H.264 MP4 using 12 whitepaper Log curves & gamut matrices, up to `1080p 60 fps` where supported), plus Resolve-style non-destructive/burned crops, on-device CinemaDNG sequence export, and Magic Lantern **MLV v2.0** export.
 
-- **Latest Release APK (`v2.0.0`, `arm64-v8a`):** [Download `erebus-raw-v2.0.0-arm64.apk`](https://github.com/faizanhashmi123/erebus-raw/releases/tag/v2.0.0)
+- **Latest Release APK (`v2.1.0`, `arm64-v8a`):** [Download `erebus-raw-v2.1.0-arm64.apk`](https://github.com/faizanhashmi123/erebus-raw/releases/tag/v2.1.0)
 - **Application ID:** `com.erebus.raw`
 - **Target Device:** Designed around Qualcomm / Snapdragon phones (verified on OnePlus 9R `LE2101`, Android 14, `arm64-v8a` only), with runtime capability probing (`CameraCapabilityProbe` and `LogVideoEncoderProbe`) and defensive Camera2 fallbacks across stock and custom Android ROMs.
 - **Privacy & Scope:** Zero root required, zero ads, zero analytics, zero Play Services, and zero `INTERNET` / location permissions.

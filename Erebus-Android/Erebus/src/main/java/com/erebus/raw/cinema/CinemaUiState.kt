@@ -94,7 +94,8 @@ enum class TimecodeMode(val label: String) {
 enum class CaptureMode(val label: String) {
     RAW_PHOTO("RAW PHOTO"),
     RAW_VIDEO("RAW VIDEO"),
-    LOG_VIDEO("LOG VIDEO")
+    LOG_VIDEO("LOG VIDEO"),
+    NORMAL("NORMAL")
 }
 
 enum class PhotoResolutionMode(val label: String, val badgeSuffix: String) {
@@ -231,6 +232,11 @@ enum class LogVideoResolution(val label: String, val targetLongEdge: Int, val pr
     FHD_1080("1080p", 1920, false)
 }
 
+enum class NormalVideoResolution(val label: String, val targetLongEdge: Int) {
+    FHD_1080("1080p", 1920),
+    UHD_4K("4K", 3840)
+}
+
 enum class LogBitratePreset(val label: String, val mbps: Int) {
     AUTO("Auto", 0),
     MBPS_25("25 Mbps", 25),
@@ -294,6 +300,25 @@ object DynamicCapabilityResolver {
             return baseList
         }
 
+        if (state.captureMode == CaptureMode.NORMAL) {
+            val enc = capability.featureGate.logVideoEncoder
+            val (tgtW, tgtH) = when (state.normalVideoResolution) {
+                NormalVideoResolution.UHD_4K -> 3840 to 2160
+                NormalVideoResolution.FHD_1080 -> 1920 to 1080
+            }
+            val encMaxFps = if (enc != null && enc.h264Supported) enc.maxFpsFor("h264", tgtW, tgtH) else 60.0
+            val hs1080 = activeCam.bestHighSpeed1080pConfig()?.fpsMax?.toDouble() ?: 0.0
+            val aeMax = activeCam.aeTargetFpsRanges.maxOfOrNull { it.second.toDouble() } ?: 30.0
+            val camSurfMax = when (state.normalVideoResolution) {
+                NormalVideoResolution.UHD_4K -> minOf(aeMax, if (activeCam.surface4kMaxFps > 0.0) activeCam.surface4kMaxFps else aeMax)
+                NormalVideoResolution.FHD_1080 -> maxOf(activeCam.rawMaxFps, hs1080, minOf(aeMax, if (activeCam.surface1080MaxFps > 0.0) activeCam.surface1080MaxFps else aeMax))
+            }
+            val camMax = maxOf(activeCam.rawMaxFps, camSurfMax).let { if (it <= 0.0) 60.0 else it }
+            val effectiveMax = if (encMaxFps > 0.0) minOf(camMax, encMaxFps) else camMax
+            val valid = baseList.filter { it <= effectiveMax + 0.5 }
+            return if (valid.isNotEmpty()) valid else listOf(23.976, 24.0, 25.0, 30.0)
+        }
+
         if (state.captureMode != CaptureMode.LOG_VIDEO) {
             val filtered = baseList.filter { activeCam.supportsRawAtFps(it) }
             return if (filtered.isNotEmpty()) filtered else listOf(23.976, 24.0, 25.0, 30.0)
@@ -322,6 +347,12 @@ object DynamicCapabilityResolver {
         val effectiveMax = if (encMaxFps > 0.0) minOf(camMaxFps, encMaxFps) else camMaxFps
         val valid = baseList.filter { it <= effectiveMax + 0.5 }
         return if (valid.isNotEmpty()) valid else listOf(23.976, 24.0, 25.0, 30.0)
+    }
+
+    fun availableCurvesFor(mode: CaptureMode): List<PreviewCurve> = when (mode) {
+        CaptureMode.RAW_PHOTO -> emptyList()
+        CaptureMode.NORMAL -> listOf(PreviewCurve.REC709)
+        CaptureMode.RAW_VIDEO, CaptureMode.LOG_VIDEO -> PreviewCurve.entries
     }
 
     fun availableRawQualityTiers(state: CinemaUiState): List<RawQualityTier> {
@@ -457,7 +488,12 @@ data class CinemaUiState(
     val menuOpen: Boolean = false,
     val activeMenuTab: MenuTab = MenuTab.CAMERA,
     val selectedMenuRowId: String? = null,
-    val photoOutputFormat: PhotoOutputFormat = PhotoOutputFormat.RAW
+    val photoOutputFormat: PhotoOutputFormat = PhotoOutputFormat.RAW,
+    val recordingBytesWritten: Long = 0L,
+    val normalVideoResolution: NormalVideoResolution = NormalVideoResolution.UHD_4K,
+    val normalFilterEnabled: Boolean = false,
+    val selectedNormalFilterId: String = "standard",
+    val zoomRatio: Float = 1.0f
 ) {
     fun formatBadgeText(): String {
         val fpsLabel = if (abs(fps - 23.976) < 0.01) {
@@ -467,13 +503,14 @@ data class CinemaUiState(
         } else {
             String.format(Locale.US, "%.2fp", fps)
         }
-        val bitLabel = "${bitsPerPixel}-bit"
+        val bitLabel = "${if (captureMode == CaptureMode.NORMAL) 8 else bitsPerPixel}-bit"
         val modePrefix = when {
             useFakeCamera && isRecording -> "SIM · REC"
             useFakeCamera -> "NO RAW · SIM"
             isRecording -> "REC"
             captureMode == CaptureMode.RAW_PHOTO -> "PHOTO"
             captureMode == CaptureMode.LOG_VIDEO -> "LOG"
+            captureMode == CaptureMode.NORMAL -> "STD"
             else -> "RAW"
         }
         return if (captureMode == CaptureMode.RAW_PHOTO && !isRecording) {
@@ -522,12 +559,32 @@ data class CinemaUiState(
                 }
             }
         }
+        if (captureMode == CaptureMode.LOG_VIDEO) {
+            return when (logVideoResolution) {
+                LogVideoResolution.FULL_SENSOR -> "Full"
+                LogVideoResolution.UHD_4K -> "4K"
+                LogVideoResolution.FHD_1080 -> "1080p"
+            }
+        }
+        if (captureMode == CaptureMode.NORMAL) {
+            return normalVideoResolution.label
+        }
         return when {
             width >= 3800 -> "4K"
             width >= 2500 -> "2.8K"
             width >= 1900 -> "FHD"
             width >= 1200 -> "HD"
             else -> "${width}p"
+        }
+    }
+
+    fun formatRecordingBytesLabel(): String {
+        val b = recordingBytesWritten.coerceAtLeast(0L)
+        return when {
+            b >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", b / 1_073_741_824.0)
+            b >= 1_048_576L -> String.format(Locale.US, "%.0f MB", b / 1_048_576.0)
+            b >= 1024L -> String.format(Locale.US, "%d KB", b / 1024L)
+            else -> "$b B"
         }
     }
 
@@ -574,12 +631,16 @@ data class CinemaUiState(
         ParameterTile.WB -> if (autoWb) "AWB" else "${wbKelvin}K"
         ParameterTile.TINT -> if (abs(tint) < 0.5f) "0" else String.format(Locale.US, "%+d", tint.roundToInt())
         ParameterTile.FOCUS -> if (autoFocus) "AF" else if (focusDistanceDiopters <= 0.01f) "∞" else String.format(Locale.US, "%.2fm", 1.0f / focusDistanceDiopters)
-        ParameterTile.LUT -> if (captureMode == CaptureMode.RAW_PHOTO) {
-            if (photoFilterEnabled) PhotoFilterCatalog.findById(selectedPhotoFilterId).shortName else "OFF"
-        } else if (lutEnabled && lutName != "OFF") {
-            lutName
-        } else {
-            previewCurve.label.uppercase(Locale.US)
+        ParameterTile.LUT -> when {
+            captureMode == CaptureMode.RAW_PHOTO ->
+                if (photoFilterEnabled) PhotoFilterCatalog.findById(selectedPhotoFilterId).shortName else "OFF"
+            captureMode == CaptureMode.NORMAL -> when {
+                normalFilterEnabled -> PhotoFilterCatalog.findById(selectedNormalFilterId).shortName
+                lutEnabled && lutName != "OFF" -> lutName
+                else -> "Standard"
+            }
+            lutEnabled && lutName != "OFF" -> lutName
+            else -> previewCurve.label.uppercase(Locale.US)
         }
         ParameterTile.MONITOR -> if (hasAnyMonitorToolActive()) "On" else "Off"
     }
@@ -588,12 +649,16 @@ data class CinemaUiState(
         ParameterTile.EI -> "$eiIso"
         ParameterTile.WB -> "${wbKelvin}K"
         ParameterTile.FOCUS -> if (autoFocus) "AF" else if (focusDistanceDiopters <= 0.01f) "∞" else String.format(Locale.US, "%.1fm", 1.0f / focusDistanceDiopters)
-        ParameterTile.LUT -> if (captureMode == CaptureMode.RAW_PHOTO) {
-            if (photoFilterEnabled) PhotoFilterCatalog.findById(selectedPhotoFilterId).shortName else "Filter"
-        } else if (lutEnabled && lutName != "OFF") {
-            lutName
-        } else {
-            previewCurve.label
+        ParameterTile.LUT -> when {
+            captureMode == CaptureMode.RAW_PHOTO ->
+                if (photoFilterEnabled) PhotoFilterCatalog.findById(selectedPhotoFilterId).shortName else "Filter"
+            captureMode == CaptureMode.NORMAL -> when {
+                normalFilterEnabled -> PhotoFilterCatalog.findById(selectedNormalFilterId).shortName
+                lutEnabled && lutName != "OFF" -> lutName
+                else -> "Standard"
+            }
+            lutEnabled && lutName != "OFF" -> lutName
+            else -> previewCurve.label
         }
         ParameterTile.MONITOR -> if (hasAnyMonitorToolActive()) "On" else "Off"
         else -> tileDisplayValue(tile)
@@ -627,10 +692,13 @@ data class CinemaUiState(
         }
         ParameterTile.TINT -> if (abs(tint) < 0.5f) ControlStateKind.DEFAULT else ControlStateKind.MANUAL
         ParameterTile.FOCUS -> if (autoFocus) ControlStateKind.AUTO else ControlStateKind.MANUAL
-        ParameterTile.LUT -> if (captureMode == CaptureMode.RAW_PHOTO) {
-            if (photoFilterEnabled) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
-        } else {
-            if (lutEnabled || previewCurve != PreviewCurve.DEFAULT_LOG) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
+        ParameterTile.LUT -> when {
+            captureMode == CaptureMode.RAW_PHOTO ->
+                if (photoFilterEnabled) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
+            captureMode == CaptureMode.NORMAL ->
+                if (normalFilterEnabled || lutEnabled) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
+            else ->
+                if (lutEnabled || previewCurve != PreviewCurve.DEFAULT_LOG) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
         }
         ParameterTile.MONITOR -> if (hasAnyMonitorToolActive()) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
         ParameterTile.FPS -> ControlStateKind.DEFAULT
@@ -736,10 +804,10 @@ data class CinemaUiState(
                 copy(autoWb = true, wbKelvinManual = false, wbKelvin = 5600, tint = 0f)
             }
             ParameterTile.FOCUS -> copy(autoFocus = true, focusDistanceDiopters = 0f, afLocked = false)
-            ParameterTile.LUT -> if (captureMode == CaptureMode.RAW_PHOTO) {
-                copy(photoFilterEnabled = false)
-            } else {
-                copy(lutEnabled = false, monitorAsRec709 = false, previewCurve = PreviewCurve.DEFAULT_LOG)
+            ParameterTile.LUT -> when (captureMode) {
+                CaptureMode.RAW_PHOTO -> copy(photoFilterEnabled = false)
+                CaptureMode.NORMAL -> copy(normalFilterEnabled = false, selectedNormalFilterId = "standard", lutEnabled = false)
+                else -> copy(lutEnabled = false, monitorAsRec709 = false, previewCurve = PreviewCurve.DEFAULT_LOG)
             }
             ParameterTile.MONITOR -> copy(
                 histogramEnabled = false,

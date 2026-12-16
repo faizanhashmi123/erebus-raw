@@ -516,7 +516,7 @@
                     style="@style/Erebus.Text.Caption"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Merging 48 MP+ · 0%"
+                    android:text="Merging 12 MP+ · 0%"
                     android:textColor="@color/erebus_amber" />
             </LinearLayout>
 
@@ -678,6 +678,61 @@
                 android:layout_height="wrap_content"
                 android:gravity="center"
                 android:orientation="horizontal" />
+        </LinearLayout>
+
+        <!-- One-Handed Smooth Zoom Slider + Reset (shown while recording or zoomed) -->
+        <LinearLayout
+            android:id="@+id/recordingZoomContainer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="16dp"
+            android:background="@drawable/bg_erebus_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="6dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/recordingZoomValueText"
+                style="@style/Erebus.Text.Caption"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="38dp"
+                android:text="1.0x"
+                android:textColor="@color/erebus_amber"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/recordingZoomSeekBar"
+                android:layout_width="168dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:layout_marginEnd="6dp"
+                android:max="400"
+                android:progress="0"
+                android:progressTint="@color/erebus_amber"
+                android:thumbTint="@color/erebus_amber" />
+
+            <TextView
+                android:id="@+id/recordingZoomResetBtn"
+                style="@style/Erebus.Text.Caption"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="32dp"
+                android:minWidth="44dp"
+                android:background="@drawable/bg_erebus_card"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="1x"
+                android:textColor="@color/erebus_text_primary"
+                android:visibility="gone" />
         </LinearLayout>
 
         <!-- HUD Restore Hint when overlays hidden by swipe up/down -->
@@ -1136,8 +1191,8 @@
             android:focusable="true"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp">
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
 
             <TextView
                 android:id="@+id/modeRawPhotoBtn"
@@ -1164,8 +1219,8 @@
             android:focusable="true"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp">
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
 
             <TextView
                 android:id="@+id/modeRawVideoBtn"
@@ -1193,8 +1248,8 @@
             android:focusable="true"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingStart="12dp"
-            android:paddingEnd="12dp">
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
 
             <TextView
                 android:id="@+id/modeLogVideoBtn"
@@ -1205,6 +1260,34 @@
 
             <View
                 android:id="@+id/modeLogVideoDot"
+                android:layout_width="4dp"
+                android:layout_height="4dp"
+                android:layout_marginTop="3dp"
+                android:background="@drawable/baseline_circle_24"
+                android:backgroundTint="@color/erebus_amber"
+                android:visibility="invisible" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/modeNormalWrap"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
+
+            <TextView
+                android:id="@+id/modeNormalBtn"
+                style="@style/Erebus.Text.ModeLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="NORMAL" />
+
+            <View
+                android:id="@+id/modeNormalDot"
                 android:layout_width="4dp"
                 android:layout_height="4dp"
                 android:layout_marginTop="3dp"

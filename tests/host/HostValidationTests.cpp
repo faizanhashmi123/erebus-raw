@@ -1697,6 +1697,136 @@ void testStreamerWriteErrorSafety(const std::string& outDir) {
     std::cout << "[PASS] RawBufferStreamer caught write error cleanly without crashing.\n";
 }
 
+void test48MpPlusTextChartTripodAndHandheld() {
+    std::cout << "[TEST] 48 MP+ (2x) fine-text chart on Tripod (dx=dy=0) vs Handheld...\n";
+    const int w = 240;
+    const int h = 180;
+    const int w2 = w * 2;
+    const int h2 = h * 2;
+
+    motioncam::FakeCameraConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.pixelFormat = motioncam::PixelFormat::RAW16;
+    motioncam::FakeCameraSource src(cfg);
+    auto camMeta = src.buildCameraMetadata();
+
+    // Build ground-truth 2x neutral fine-text / stroke chart (sharp 2-px strokes + 1-sensor-px bars)
+    std::vector<float> gt2x(static_cast<size_t>(w2) * h2, 0.08f);
+    for (int y = 40; y < h2 - 40; ++y) {
+        for (int x = 40; x < w2 - 40; ++x) {
+            // Fine 2x2-px grid of crisp "text-like" strokes
+            const bool strokeH = ((y % 16) >= 4 && (y % 16) <= 6) && ((x % 24) >= 4 && (x % 24) <= 18);
+            const bool strokeV = ((x % 24) >= 10 && (x % 24) <= 12) && ((y % 16) >= 4 && (y % 16) <= 13);
+            if (strokeH || strokeV) gt2x[static_cast<size_t>(y) * w2 + x] = 0.72f;
+        }
+    }
+
+    const float wl = static_cast<float>(camMeta.getWhiteLevel(motioncam::RawImageMetadata()));
+    const auto& blv = camMeta.getBlackLevel(motioncam::RawImageMetadata());
+    const float bl0 = blv.empty() ? 0.0f : blv[0];
+    auto makeChartFrame = [&](int idx, float sx, float sy) -> std::shared_ptr<motioncam::RawImageBuffer> {
+        const cv::Vec3f wb(0.55f, 1.0f, 0.61f);
+        auto buf = std::make_shared<motioncam::RawImageBuffer>(
+            std::make_unique<motioncam::NativeHostBuffer>(static_cast<size_t>(w) * h * 2));
+        buf->width = w;
+        buf->height = h;
+        buf->rowStride = w * 2;
+        buf->pixelFormat = motioncam::PixelFormat::RAW16;
+        buf->metadata.exposureTime = 10000000L;
+        buf->metadata.iso = 200;
+        buf->metadata.timestampNs = static_cast<int64_t>(idx) * 33333333LL;
+        buf->metadata.asShot = wb;
+        uint8_t* dst = buf->data->lock(true);
+        uint16_t* u16 = reinterpret_cast<uint16_t*>(dst);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                // Sample ground-truth 2x at (2*(x + sx), 2*(y + sy))
+                const float gx = std::max(0.0f, std::min(static_cast<float>(w2 - 2), (static_cast<float>(x) + sx) * 2.0f));
+                const float gy = std::max(0.0f, std::min(static_cast<float>(h2 - 2), (static_cast<float>(y) + sy) * 2.0f));
+                const int ix = static_cast<int>(gx), iy = static_cast<int>(gy);
+                const float fx = gx - ix, fy = gy - iy;
+                const float v00 = gt2x[static_cast<size_t>(iy) * w2 + ix];
+                const float v10 = gt2x[static_cast<size_t>(iy) * w2 + ix + 1];
+                const float v01 = gt2x[static_cast<size_t>(iy + 1) * w2 + ix];
+                const float v11 = gt2x[static_cast<size_t>(iy + 1) * w2 + ix + 1];
+                const float val = (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+                const int oddX = x & 1, oddY = y & 1;
+                const int cfaC = (oddY == 0) ? (oddX == 0 ? 0 : 1) : (oddX == 0 ? 1 : 2);
+                const float scaleWb = (cfaC == 0) ? wb[0] : (cfaC == 2 ? wb[2] : wb[1]);
+                const uint16_t adu = static_cast<uint16_t>(std::max(0.0f, std::min(wl, bl0 + val * scaleWb * (wl - bl0))));
+                u16[static_cast<size_t>(y) * w + x] = adu;
+            }
+        }
+        buf->data->unlock();
+        buf->data->setValidRange(0, static_cast<size_t>(w) * h * 2);
+        return buf;
+    };
+
+    auto evalChart = [&](const motioncam::SuperResMergeResult& res, const char* tag) {
+        EREBUS_REQUIRE(res.success && res.isLinearRgb && res.outWidth == w2 && res.outHeight == h2);
+        double sumChromaZipper = 0.0;
+        double maxChromaZipper = 0.0;
+        size_t totalPx = 0;
+        double strokeSum = 0.0, bgSum = 0.0;
+        size_t strokeCnt = 0, bgCnt = 0;
+        for (int y = 44; y < h2 - 44; ++y) {
+            const uint16_t* row = res.outLinearRgb16.ptr<uint16_t>(y);
+            for (int x = 44; x < w2 - 44; ++x) {
+                const float r = row[x * 3 + 0] / 65535.0f;
+                const float g = row[x * 3 + 1] / 65535.0f;
+                const float b = row[x * 3 + 2] / 65535.0f;
+                const double zip = std::max(std::abs(r - g), std::abs(b - g));
+                sumChromaZipper += zip;
+                maxChromaZipper = std::max(maxChromaZipper, zip);
+                totalPx++;
+                const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                if (gt2x[static_cast<size_t>(y) * w2 + x] > 0.5f) {
+                    strokeSum += lum;
+                    strokeCnt++;
+                } else {
+                    bgSum += lum;
+                    bgCnt++;
+                }
+            }
+        }
+        const double meanZipper = sumChromaZipper / std::max<size_t>(1, totalPx);
+        const double meanStroke = strokeSum / std::max<size_t>(1, strokeCnt);
+        const double meanBg = bgSum / std::max<size_t>(1, bgCnt);
+        const double contrast = meanStroke - meanBg;
+        std::cout << "  [" << tag << "] usedSubpixel=" << res.usedSubpixelRes
+                  << " contrast=" << contrast << " meanZipper=" << meanZipper << " maxZipper=" << maxChromaZipper << "\n";
+        EREBUS_REQUIRE(contrast > 0.20);
+        EREBUS_REQUIRE(meanZipper < 0.09);
+        EREBUS_REQUIRE(maxChromaZipper < 0.60);
+    };
+
+    // 1. Tripod: 16 frames with zero shift (dx=0, dy=0)
+    std::vector<std::shared_ptr<motioncam::RawImageBuffer>> tripodBurst;
+    for (int i = 0; i < 16; ++i) tripodBurst.push_back(makeChartFrame(i, 0.0f, 0.0f));
+    motioncam::SuperResMergeConfig tCfg;
+    tCfg.scaleFactor = 2;
+    tCfg.hdrBracket = false;
+    auto tripodRes = motioncam::SuperResEngine::mergeBurst(tripodBurst, camMeta, tCfg);
+    EREBUS_REQUIRE(!tripodRes.usedSubpixelRes);
+    evalChart(tripodRes, "Tripod 2x");
+
+    // 2. Handheld: 16 frames with sub-pixel jitter
+    std::vector<std::shared_ptr<motioncam::RawImageBuffer>> handBurst;
+    for (int i = 0; i < 16; ++i) {
+        const float sx = (i == 0) ? 0.0f : (0.35f * ((i % 3) - 1) + 0.12f * ((i / 3) % 2));
+        const float sy = (i == 0) ? 0.0f : (0.35f * (((i + 1) % 3) - 1) + 0.10f * ((i / 2) % 2));
+        handBurst.push_back(makeChartFrame(i, sx, sy));
+    }
+    motioncam::SuperResMergeConfig hCfg;
+    hCfg.scaleFactor = 2;
+    hCfg.hdrBracket = false;
+    auto handRes = motioncam::SuperResEngine::mergeBurst(handBurst, camMeta, hCfg);
+    EREBUS_REQUIRE(handRes.usedSubpixelRes);
+    evalChart(handRes, "Handheld 2x");
+    std::cout << "[PASS] 48 MP+ Tripod Lanczos4+USM & Handheld anisotropic 2x text chart verified.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1720,6 +1850,7 @@ int main(int argc, char** argv) {
     testHdrBracketAndLutBayerDng(outDir);
     testRawVideoHighMediumTiersNonBlack(outDir);
     testStreamerWriteErrorSafety(outDir);
+    test48MpPlusTextChartTripodAndHandheld();
 
     std::cout << "ALL_HOST_CPP_TESTS_PASSED\n";
     return 0;

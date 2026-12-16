@@ -109,6 +109,8 @@ data class CameraDeviceCapability(
     val physicalHeightMm: Float = 0f,
     val highSpeedVideoConfigs: List<HighSpeedVideoConfig> = emptyList(),
     val rawMaxFps: Double = 0.0,
+    val surface1080MaxFps: Double = 0.0,
+    val surface4kMaxFps: Double = 0.0,
     val isMonochrome: Boolean = false,
     val isDepthOnly: Boolean = false,
     val hiddenFromLensRow: Boolean = false

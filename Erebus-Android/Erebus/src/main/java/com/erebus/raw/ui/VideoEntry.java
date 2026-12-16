@@ -23,6 +23,7 @@ public class VideoEntry implements Cloneable {
     private long createdAt;
     private boolean isInternal;
     private boolean isLogVideo;
+    private boolean isNormalVideo;
     private boolean isRawPhoto;
     private String logCurveLabel;
     private String logCodecLabel;
@@ -102,6 +103,14 @@ public class VideoEntry implements Cloneable {
 
     public boolean isLogVideo() {
         return isLogVideo;
+    }
+
+    public boolean isNormalVideo() {
+        return isNormalVideo;
+    }
+
+    public void setIsNormalVideo(boolean isNormalVideo) {
+        this.isNormalVideo = isNormalVideo;
     }
 
     public void setIsLogVideo(boolean isLogVideo) {
@@ -277,6 +286,20 @@ public class VideoEntry implements Cloneable {
             if ("JPEG".equalsIgnoreCase(photoAspectLabel)) return "JPG";
             return companionPreviewUri != null ? "DNG+JPG" : "DNG";
         }
+        if (isNormalVideo) {
+            String res = logWidth >= 3800 ? "4K" : (logWidth >= 1900 ? "1080p" : getShortResolutionBadge());
+            float fps = getFrameRate();
+            String fpsStr = fps > 0f ? String.format(Locale.US, "%.0fp", fps) : "";
+            StringBuilder sb = new StringBuilder();
+            if (!res.isEmpty()) sb.append(res);
+            if (!fpsStr.isEmpty()) {
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(fpsStr);
+            }
+            if (sb.length() > 0) sb.append(" · ");
+            sb.append("H.264");
+            return sb.toString();
+        }
         String kind = isLogVideo ? "LOG" : "RAW";
         String res = getShortResolutionBadge();
         float fps = getFrameRate();
@@ -289,6 +312,7 @@ public class VideoEntry implements Cloneable {
 
     public String getFilterCategory() {
         if (isRawPhoto) return "PHOTO";
+        if (isNormalVideo) return "NORMAL";
         if (isLogVideo) return "LOG";
         return "RAW";
     }
@@ -297,6 +321,11 @@ public class VideoEntry implements Cloneable {
         if (isRawPhoto) {
             if ("JPEG".equalsIgnoreCase(photoAspectLabel)) return "JPEG";
             return companionPreviewUri != null ? "DNG + JPEG" : "DNG";
+        }
+        if (isNormalVideo) {
+            return (logCurveLabel != null && !logCurveLabel.isEmpty() && !"Standard".equalsIgnoreCase(logCurveLabel))
+                    ? ("H.264 · " + logCurveLabel)
+                    : "H.264";
         }
         if (isLogVideo) {
             String curve = logCurveLabel != null ? logCurveLabel : "LOG";
@@ -360,6 +389,7 @@ public class VideoEntry implements Cloneable {
         entry.createdAt = this.createdAt;
         entry.isInternal = this.isInternal;
         entry.isLogVideo = this.isLogVideo;
+        entry.isNormalVideo = this.isNormalVideo;
         entry.isRawPhoto = this.isRawPhoto;
         entry.logCurveLabel = this.logCurveLabel;
         entry.logCodecLabel = this.logCodecLabel;

@@ -211,6 +211,124 @@ namespace motioncam {
             return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
         }
 
+        void edgeDirectedDemosaicBayerNorm(
+                const float* bayer,
+                int w,
+                int h,
+                ColorFilterArrangment cfa,
+                cv::Mat& outCamRgb32f,
+                cv::Mat& outGrad32fc3)
+        {
+            outCamRgb32f = cv::Mat(h, w, CV_32FC3);
+            outGrad32fc3 = cv::Mat(h, w, CV_32FC3);
+            if (!bayer || w < 4 || h < 4) {
+                outCamRgb32f.setTo(0);
+                outGrad32fc3.setTo(0);
+                return;
+            }
+            auto atB = [&](int y, int x) -> float {
+                const int cy = std::max(0, std::min(h - 1, y));
+                const int cx = std::max(0, std::min(w - 1, x));
+                return bayer[static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx)];
+            };
+
+            // 1. Edge-directed green interpolation (Hamilton-Adams)
+            std::vector<float> green(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
+            for (int y = 0; y < h; ++y) {
+                const int oy = y & 1;
+                float* gRow = green.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                for (int x = 0; x < w; ++x) {
+                    if (cfaAtPhase(cfa, x & 1, oy) == 1) {
+                        gRow[x] = atB(y, x);
+                    } else {
+                        const float c0 = atB(y, x);
+                        const float gl = atB(y, x - 1), gr = atB(y, x + 1);
+                        const float gu = atB(y - 1, x), gd = atB(y + 1, x);
+                        const float cl2 = atB(y, x - 2), cr2 = atB(y, x + 2);
+                        const float cu2 = atB(y - 2, x), cd2 = atB(y + 2, x);
+                        const float dh = std::abs(gl - gr) + std::abs(2.0f * c0 - cl2 - cr2);
+                        const float dv = std::abs(gu - gd) + std::abs(2.0f * c0 - cu2 - cd2);
+                        const float gh = 0.5f * (gl + gr) + 0.25f * (2.0f * c0 - cl2 - cr2);
+                        const float gv = 0.5f * (gu + gd) + 0.25f * (2.0f * c0 - cu2 - cd2);
+                        float gVal;
+                        if (dh < dv * 0.85f) gVal = gh;
+                        else if (dv < dh * 0.85f) gVal = gv;
+                        else gVal = 0.5f * (gh + gv);
+                        gRow[x] = clampf(gVal, 0.0f, 1.0f);
+                    }
+                }
+            }
+
+            // 2. Green-guided R/B color-difference interpolation (zero zippering across edges)
+            auto atG = [&](int y, int x) -> float {
+                const int cy = std::max(0, std::min(h - 1, y));
+                const int cx = std::max(0, std::min(w - 1, x));
+                return green[static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx)];
+            };
+            for (int y = 0; y < h; ++y) {
+                const int oy = y & 1;
+                cv::Vec3f* dRow = outCamRgb32f.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < w; ++x) {
+                    const int ox = x & 1;
+                    const int cfaC = cfaAtPhase(cfa, ox, oy);
+                    const float g = atG(y, x);
+                    float r = g, b = g;
+                    if (cfaC == 0) {
+                        r = atB(y, x);
+                        const float db = 0.25f * (
+                            (atB(y - 1, x - 1) - atG(y - 1, x - 1)) +
+                            (atB(y - 1, x + 1) - atG(y - 1, x + 1)) +
+                            (atB(y + 1, x - 1) - atG(y + 1, x - 1)) +
+                            (atB(y + 1, x + 1) - atG(y + 1, x + 1)));
+                        b = clampf(g + db, 0.0f, 1.0f);
+                    } else if (cfaC == 2) {
+                        b = atB(y, x);
+                        const float dr = 0.25f * (
+                            (atB(y - 1, x - 1) - atG(y - 1, x - 1)) +
+                            (atB(y - 1, x + 1) - atG(y - 1, x + 1)) +
+                            (atB(y + 1, x - 1) - atG(y + 1, x - 1)) +
+                            (atB(y + 1, x + 1) - atG(y + 1, x + 1)));
+                        r = clampf(g + dr, 0.0f, 1.0f);
+                    } else {
+                        const int cfaH = cfaAtPhase(cfa, ox ^ 1, oy);
+                        const float dH = 0.5f * ((atB(y, x - 1) - atG(y, x - 1)) + (atB(y, x + 1) - atG(y, x + 1)));
+                        const float dV = 0.5f * ((atB(y - 1, x) - atG(y - 1, x)) + (atB(y + 1, x) - atG(y + 1, x)));
+                        if (cfaH == 0) {
+                            r = clampf(g + dH, 0.0f, 1.0f);
+                            b = clampf(g + dV, 0.0f, 1.0f);
+                        } else {
+                            b = clampf(g + dH, 0.0f, 1.0f);
+                            r = clampf(g + dV, 0.0f, 1.0f);
+                        }
+                    }
+                    dRow[x] = cv::Vec3f(r, g, b);
+                }
+            }
+
+            // 3. Gradient orientation + normalized edge strength on luma for anisotropic 2x kernel
+            for (int y = 0; y < h; ++y) {
+                const int ym = std::max(0, y - 1);
+                const int yp = std::min(h - 1, y + 1);
+                const cv::Vec3f* rm = outCamRgb32f.ptr<cv::Vec3f>(ym);
+                const cv::Vec3f* r0 = outCamRgb32f.ptr<cv::Vec3f>(y);
+                const cv::Vec3f* rp = outCamRgb32f.ptr<cv::Vec3f>(yp);
+                cv::Vec3f* gOut = outGrad32fc3.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < w; ++x) {
+                    const int xm = std::max(0, x - 1);
+                    const int xp = std::min(w - 1, x + 1);
+                    auto lum = [](const cv::Vec3f& v) -> float {
+                        return 0.25f * v[0] + 0.50f * v[1] + 0.25f * v[2];
+                    };
+                    const float gx = 0.5f * (lum(r0[xp]) - lum(r0[xm]));
+                    const float gy = 0.5f * (lum(rp[x]) - lum(rm[x]));
+                    const float mag = std::sqrt(gx * gx + gy * gy);
+                    const float inv = (mag > 1e-5f) ? (1.0f / mag) : 0.0f;
+                    const float edgeStr = clampf((mag - 0.015f) / 0.08f, 0.0f, 1.0f);
+                    gOut[x] = cv::Vec3f(gx * inv, gy * inv, edgeStr);
+                }
+            }
+        }
+
         // Phase 3: Hasinoff/Mertens 2-Exposure Laplacian Pyramid Exposure Fusion + Camera2 Hardware Face Lift.
         // Inputs:
         //   hdrLum   (CV_32FC1, size fH x fW): unbaked merged linear scene luminance [0 .. hiScale]
@@ -643,16 +761,16 @@ namespace motioncam {
                             }
                             float sad = 0.0f;
                             int validCnt = 0;
-                            for (int py = 0; py < tileSizeG; py += 2) {
+                            for (int py = 0; py < tileSizeG; ++py) {
                                 const float* rp = refG + static_cast<size_t>(ty0 + py) * static_cast<size_t>(gw) + tx0;
                                 const float* cp = cmpG + static_cast<size_t>(ty0 + py + dyG) * static_cast<size_t>(gw) + (tx0 + dxG);
-                                for (int px = 0; px < tileSizeG; px += 2) {
+                                for (int px = 0; px < tileSizeG; ++px) {
                                     if (hdrBracket && (rp[px] >= 0.92f || cp[px] >= cmpClipScaled)) continue;
                                     sad += std::abs(rp[px] - cp[px]);
                                     ++validCnt;
                                 }
                             }
-                            const float normSad = (validCnt >= 12) ? (sad / static_cast<float>(validCnt)) : 1e5f;
+                            const float normSad = (validCnt >= 24) ? (sad / static_cast<float>(validCnt)) : 1e5f;
                             costs[c] = normSad;
                             if (normSad < bestCost) {
                                 bestCost = normSad;
@@ -664,24 +782,86 @@ namespace motioncam {
                         }
                     }
 
-                    if (hdrBracket && bestValidSamples < 12) {
+                    if (hdrBracket && bestValidSamples < 24) {
                         tileSatWeak[tIdx] = 1;
                         outDxFullPx[tIdx] = 2.0f * static_cast<float>(initDxG);
                         outDyFullPx[tIdx] = 2.0f * static_cast<float>(initDyG);
                         outTileError[tIdx] = 0.0f;
                     } else {
-                        const int bx = bestLocalIdx % 7;
-                        const int by = bestLocalIdx / 7;
-                        float subX = 0.0f, subY = 0.0f;
-                        if (bx > 0 && bx < 6 && costs[bestLocalIdx - 1] < 1e4f && costs[bestLocalIdx + 1] < 1e4f) {
-                            subX = quadSymFitOffset(costs[bestLocalIdx - 1], costs[bestLocalIdx], costs[bestLocalIdx + 1]);
+                        // Tight full-res 1-sensor-pixel (0.5 half-res px) refinement around half-res peak
+                        auto evalHalfResSad = [&](float fdxG, float fdyG, int& outCnt) -> float {
+                            const int ix0 = static_cast<int>(std::floor(fdxG));
+                            const int iy0 = static_cast<int>(std::floor(fdyG));
+                            const float ax = fdxG - static_cast<float>(ix0);
+                            const float ay = fdyG - static_cast<float>(iy0);
+                            if (tx0 + ix0 < 0 || tx0 + ix0 + tileSizeG + 1 >= gw ||
+                                ty0 + iy0 < 0 || ty0 + iy0 + tileSizeG + 1 >= gh) {
+                                outCnt = 0;
+                                return 1e5f;
+                            }
+                            const float w00 = (1.0f - ay) * (1.0f - ax);
+                            const float w10 = (1.0f - ay) * ax;
+                            const float w01 = ay * (1.0f - ax);
+                            const float w11 = ay * ax;
+                            float sad = 0.0f;
+                            int cnt = 0;
+                            for (int py = 0; py < tileSizeG; ++py) {
+                                const float* rp = refG + static_cast<size_t>(ty0 + py) * static_cast<size_t>(gw) + tx0;
+                                const float* cp0 = cmpG + static_cast<size_t>(ty0 + py + iy0) * static_cast<size_t>(gw) + (tx0 + ix0);
+                                const float* cp1 = cp0 + gw;
+                                for (int px = 0; px < tileSizeG; ++px) {
+                                    const float cVal = cp0[px] * w00 + cp0[px + 1] * w10 + cp1[px] * w01 + cp1[px + 1] * w11;
+                                    if (hdrBracket && (rp[px] >= 0.92f || cVal >= cmpClipScaled)) continue;
+                                    sad += std::abs(rp[px] - cVal);
+                                    ++cnt;
+                                }
+                            }
+                            outCnt = cnt;
+                            return (cnt >= 24) ? (sad / static_cast<float>(cnt)) : 1e5f;
+                        };
+
+                        float fineCosts[9];
+                        int bestFineIdx = 4;
+                        float bestFineCost = bestCost;
+                        int bestFineDxHalf = 0, bestFineDyHalf = 0;
+                        for (int syHalf = -1; syHalf <= 1; ++syHalf) {
+                            for (int sxHalf = -1; sxHalf <= 1; ++sxHalf) {
+                                const int idx = (syHalf + 1) * 3 + (sxHalf + 1);
+                                if (sxHalf == 0 && syHalf == 0) {
+                                    fineCosts[idx] = bestCost;
+                                    continue;
+                                }
+                                int fCnt = 0;
+                                const float fc = evalHalfResSad(
+                                    static_cast<float>(bestDxG) + 0.5f * static_cast<float>(sxHalf),
+                                    static_cast<float>(bestDyG) + 0.5f * static_cast<float>(syHalf),
+                                    fCnt);
+                                fineCosts[idx] = fc;
+                                if (fc < bestFineCost) {
+                                    bestFineCost = fc;
+                                    bestFineIdx = idx;
+                                    bestFineDxHalf = sxHalf;
+                                    bestFineDyHalf = syHalf;
+                                }
+                            }
                         }
-                        if (by > 0 && by < 6 && costs[bestLocalIdx - 7] < 1e4f && costs[bestLocalIdx + 7] < 1e4f) {
-                            subY = quadSymFitOffset(costs[bestLocalIdx - 7], costs[bestLocalIdx], costs[bestLocalIdx + 7]);
+                        float subFullX = 0.0f, subFullY = 0.0f;
+                        const float peakDxG = static_cast<float>(bestDxG) + 0.5f * static_cast<float>(bestFineDxHalf);
+                        const float peakDyG = static_cast<float>(bestDyG) + 0.5f * static_cast<float>(bestFineDyHalf);
+                        int cCntTmp = 0;
+                        const float cxm = (bestFineDxHalf == 0) ? fineCosts[bestFineIdx - 1] : evalHalfResSad(peakDxG - 0.5f, peakDyG, cCntTmp);
+                        const float cxp = (bestFineDxHalf == 0) ? fineCosts[bestFineIdx + 1] : evalHalfResSad(peakDxG + 0.5f, peakDyG, cCntTmp);
+                        if (cxm < 1e4f && cxp < 1e4f && bestFineCost < 1e4f) {
+                            subFullX = quadSymFitOffset(cxm, bestFineCost, cxp);
                         }
-                        outDxFullPx[tIdx] = 2.0f * (static_cast<float>(bestDxG) + subX);
-                        outDyFullPx[tIdx] = 2.0f * (static_cast<float>(bestDyG) + subY);
-                        outTileError[tIdx] = bestCost;
+                        const float cym = (bestFineDyHalf == 0) ? fineCosts[bestFineIdx - 3] : evalHalfResSad(peakDxG, peakDyG - 0.5f, cCntTmp);
+                        const float cyp = (bestFineDyHalf == 0) ? fineCosts[bestFineIdx + 3] : evalHalfResSad(peakDxG, peakDyG + 0.5f, cCntTmp);
+                        if (cym < 1e4f && cyp < 1e4f && bestFineCost < 1e4f) {
+                            subFullY = quadSymFitOffset(cym, bestFineCost, cyp);
+                        }
+                        outDxFullPx[tIdx] = 2.0f * static_cast<float>(bestDxG) + static_cast<float>(bestFineDxHalf) + subFullX;
+                        outDyFullPx[tIdx] = 2.0f * static_cast<float>(bestDyG) + static_cast<float>(bestFineDyHalf) + subFullY;
+                        outTileError[tIdx] = bestFineCost;
                     }
                 }
             }
@@ -1067,6 +1247,7 @@ namespace motioncam {
 
         double sumSubSq = 0.0;
         int subCount = 0;
+        int lowMotionFrames = 0;
         for (int i = 0; i < numFrames; ++i) {
             if (i == refIdx || shifts[i].dx.size() != numTiles) continue;
             const float fx = std::min(shifts[i].medDx - std::floor(shifts[i].medDx),
@@ -1074,10 +1255,14 @@ namespace motioncam {
             const float fy = std::min(shifts[i].medDy - std::floor(shifts[i].medDy),
                                       1.0f - (shifts[i].medDy - std::floor(shifts[i].medDy)));
             sumSubSq += static_cast<double>(fx * fx + fy * fy);
+            if (std::hypot(fx, fy) < 0.06f) ++lowMotionFrames;
             ++subCount;
         }
         out.subpixelRmsPx = subCount > 0 ? std::sqrt(sumSubSq / subCount) : 0.0;
-        const bool subpixelDetected = (out.subpixelRmsPx >= 0.045);
+        const bool isTripodLowMotion = (subCount == 0) ||
+            (static_cast<double>(lowMotionFrames) / std::max(1, subCount) > 0.70) ||
+            (out.subpixelRmsPx < 0.045);
+        const bool subpixelDetected = !isTripodLowMotion;
 
         const auto tAfterAlign = std::chrono::steady_clock::now();
         out.alignMs = std::chrono::duration<double, std::milli>(tAfterAlign - tStart).count();
@@ -1317,12 +1502,19 @@ namespace motioncam {
 
         const float scaleF = static_cast<float>(scale);
         const float effMotionThresh = cfg.hdrBracket ? std::max(cfg.motionRejectThresh, 0.28f) : cfg.motionRejectThresh;
-        // Radius must reach midpoint of diagonal CFA Red/Blue separation (1.0*scale in both X and Y -> sqrt(2)*scale)
+        const bool useTripodPath = (scale >= 2 && isTripodLowMotion);
+        const float effSplatScaleF = useTripodPath ? 1.0f : scaleF;
+        const int effOutW = useTripodPath ? rawW : outW;
+        const int effOutH = useTripodPath ? rawH : outH;
         const float splatSlope = (scale >= 3) ? 0.31f : (scale == 2 ? 0.40f : 0.60f);
-        const float splatRadiusOut = (scale >= 3) ? 3.20f : (scale == 2 ? 2.45f : 1.65f);
+        const float splatRadiusOut = useTripodPath ? 1.15f : ((scale >= 3) ? 2.60f : (scale == 2 ? 2.00f : 1.65f));
         const float splatPadIn = 26.0f; // +-24px alignment offset + 2px kernel margin
         float maxFrameEvGain = 1.0f;
         for (float eg : frameEvGain) maxFrameEvGain = std::max(maxFrameEvGain, eg);
+
+        cv::Mat refDemosaic, refGrad;
+        edgeDirectedDemosaicBayerNorm(refNorm.data(), rawW, rawH, cfa, refDemosaic, refGrad);
+        const float refEvGain = cfg.hdrBracket ? frameEvGain[static_cast<size_t>(refIdx)] : 1.0f;
 
         const bool useLutTop = cfg.applyLut && cfg.lutSize >= 2 && cfg.lutRgbData != nullptr;
         const bool keepUnbakedLinearDng = cfg.hdrBracket && !useLutTop;
@@ -1484,13 +1676,228 @@ namespace motioncam {
             guideMap.valid = true;
         }
 
+        cv::Mat tripodUpRgb;
+        if (useTripodPath) {
+            std::vector<float> tripodAcc(static_cast<size_t>(rawH) * static_cast<size_t>(rawW) * 6u, 0.0f);
+            constexpr float kTripodPriorW = 0.25f;
+            for (int y = 0; y < rawH; ++y) {
+                const cv::Vec3f* rd = refDemosaic.ptr<cv::Vec3f>(y);
+                float* dst = tripodAcc.data() + static_cast<size_t>(y) * rawW * 6u;
+                for (int x = 0; x < rawW; ++x) {
+                    dst[x * 6 + 0] = kTripodPriorW * rd[x][0] * refEvGain;
+                    dst[x * 6 + 1] = kTripodPriorW * rd[x][1] * refEvGain;
+                    dst[x * 6 + 2] = kTripodPriorW * rd[x][2] * refEvGain;
+                    dst[x * 6 + 3] = kTripodPriorW;
+                    dst[x * 6 + 4] = kTripodPriorW;
+                    dst[x * 6 + 5] = kTripodPriorW;
+                }
+            }
+            std::vector<uint16_t> tmpFullU16;
+            for (int fIdx = 0; fIdx < numFrames; ++fIdx) {
+                if (!frames[fIdx] || shifts[fIdx].dx.size() != numTiles) continue;
+                const bool isRef = (fIdx == refIdx);
+                const uint16_t* fullU16Ptr = nullptr;
+                if (!isRef) {
+                    if (!unpackRowsToU16(*frames[fIdx], 0, rawH, tmpFullU16)) continue;
+                    fullU16Ptr = tmpFullU16.data();
+                }
+                const float fEvGain = cfg.hdrBracket ? frameEvGain[static_cast<size_t>(fIdx)] : 1.0f;
+                const bool isDarkestBracket = !cfg.hdrBracket || (fEvGain >= maxFrameEvGain * 0.82f);
+                const float shadowPref = clampf(1.0f / std::max(0.35f, fEvGain), 0.40f, 3.0f);
+
+                std::vector<float> effTileDx, effTileDy, effTileConf;
+                if (!isRef) {
+                    effTileDx.resize(numTiles);
+                    effTileDy.resize(numTiles);
+                    effTileConf.resize(numTiles);
+                    for (size_t tIdx = 0; tIdx < numTiles; ++tIdx) {
+                        const float err = shifts[fIdx].err[tIdx];
+                        if (err > effMotionThresh) {
+                            effTileDx[tIdx] = shifts[fIdx].medDx;
+                            effTileDy[tIdx] = shifts[fIdx].medDy;
+                            effTileConf[tIdx] = 0.0f;
+                        } else {
+                            effTileDx[tIdx] = shifts[fIdx].dx[tIdx];
+                            effTileDy[tIdx] = shifts[fIdx].dy[tIdx];
+                            effTileConf[tIdx] = clampf(1.0f - (err / std::max(1e-4f, effMotionThresh)), 0.25f, 1.0f);
+                        }
+                    }
+                }
+
+                const float invTileSz = 1.0f / static_cast<float>(tileSensorSize);
+                for (int iy = 0; iy < rawH; ++iy) {
+                    const int oddY = iy & 1;
+                    const int phaseBase = oddY * 2;
+                    const int chanEven = cfaAtPhase(cfa, 0, oddY);
+                    const int chanOdd = cfaAtPhase(cfa, 1, oddY);
+                    const float fyCoord = static_cast<float>(iy) * invTileSz - 0.5f;
+                    const int tr0 = std::max(0, std::min(gridRows - 1, static_cast<int>(std::floor(fyCoord))));
+                    const int tr1 = std::min(gridRows - 1, tr0 + 1);
+                    const float wy1 = clampf(fyCoord - static_cast<float>(tr0), 0.0f, 1.0f);
+                    const float wy0 = 1.0f - wy1;
+                    const float* normRow = isRef ? (refNorm.data() + static_cast<size_t>(iy) * rawW) : nullptr;
+                    const uint16_t* rawRow = fullU16Ptr ? (fullU16Ptr + static_cast<size_t>(iy) * rawW) : nullptr;
+                    const int iyPartner = std::max(0, std::min(rawH - 1, iy ^ 1));
+                    const float* normPartnerRow = isRef ? (refNorm.data() + static_cast<size_t>(iyPartner) * rawW) : nullptr;
+                    const uint16_t* rawPartnerRow = fullU16Ptr ? (fullU16Ptr + static_cast<size_t>(iyPartner) * rawW) : nullptr;
+                    const int phasePartnerBase = (iyPartner & 1) * 2;
+                    const cv::Vec3f* gRow = refGrad.ptr<cv::Vec3f>(iy);
+
+                    if (!isRef) {
+                        const int trCount = std::min(gridRows - 1, iy / tileSensorSize);
+                        double locT = 0.0, locR = 0.0;
+                        for (int tc = 0; tc < gridCols; ++tc) {
+                            locT += 1.0;
+                            if (shifts[fIdx].err[static_cast<size_t>(trCount) * gridCols + tc] > effMotionThresh) locR += 1.0;
+                        }
+                        double curT = totalTilesChecked.load();
+                        while (!totalTilesChecked.compare_exchange_weak(curT, curT + locT)) {}
+                        double curR = totalRejected.load();
+                        while (!totalRejected.compare_exchange_weak(curR, curR + locR)) {}
+                    }
+
+                    for (int ix = 0; ix < rawW; ++ix) {
+                        float dx = 0.0f, dy = 0.0f, tileConf = 1.25f;
+                        if (!isRef) {
+                            const float fxCoord = static_cast<float>(ix) * invTileSz - 0.5f;
+                            const int tc0 = std::max(0, std::min(gridCols - 1, static_cast<int>(std::floor(fxCoord))));
+                            const int tc1 = std::min(gridCols - 1, tc0 + 1);
+                            const float wx1 = clampf(fxCoord - static_cast<float>(tc0), 0.0f, 1.0f);
+                            const float wx0 = 1.0f - wx1;
+                            const size_t i00 = static_cast<size_t>(tr0) * gridCols + tc0;
+                            const size_t i10 = static_cast<size_t>(tr0) * gridCols + tc1;
+                            const size_t i01 = static_cast<size_t>(tr1) * gridCols + tc0;
+                            const size_t i11 = static_cast<size_t>(tr1) * gridCols + tc1;
+                            const float w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
+                            dx = effTileDx[i00] * w00 + effTileDx[i10] * w10 + effTileDx[i01] * w01 + effTileDx[i11] * w11;
+                            dy = effTileDy[i00] * w00 + effTileDy[i10] * w10 + effTileDy[i01] * w01 + effTileDy[i11] * w11;
+                            tileConf = effTileConf[i00] * w00 + effTileConf[i10] * w10 + effTileConf[i01] * w01 + effTileConf[i11] * w11;
+                            if (tileConf <= 1e-4f) continue;
+                        }
+                        const int oddX = ix & 1;
+                        const float valRaw = normRow
+                                ? normRow[ix]
+                                : clampf((static_cast<float>(rawRow[ix]) - bl[phaseBase + oddX]) * invDen[phaseBase + oddX], 0.0f, 1.0f);
+                        float expW = 1.0f;
+                        if (cfg.hdrBracket) {
+                            if (!isDarkestBracket) {
+                                const int ixP = std::max(0, std::min(rawW - 1, ix ^ 1));
+                                const float q01 = normRow ? normRow[ixP]
+                                        : clampf((static_cast<float>(rawRow[ixP]) - bl[phaseBase + (ixP & 1)]) * invDen[phaseBase + (ixP & 1)], 0.0f, 1.0f);
+                                const float q10 = normPartnerRow ? normPartnerRow[ix]
+                                        : clampf((static_cast<float>(rawPartnerRow[ix]) - bl[phasePartnerBase + oddX]) * invDen[phasePartnerBase + oddX], 0.0f, 1.0f);
+                                const float q11 = normPartnerRow ? normPartnerRow[ixP]
+                                        : clampf((static_cast<float>(rawPartnerRow[ixP]) - bl[phasePartnerBase + (ixP & 1)]) * invDen[phasePartnerBase + (ixP & 1)], 0.0f, 1.0f);
+                                const float quadMax = std::max(std::max(valRaw, q01), std::max(q10, q11));
+                                if (quadMax >= 0.90f) continue;
+                                const float u = clampf((quadMax - 0.72f) / 0.18f, 0.0f, 1.0f);
+                                expW = shadowPref * (1.0f - (u * u * (3.0f - 2.0f * u)));
+                            } else {
+                                expW = std::max(0.45f, shadowPref);
+                            }
+                            if (fEvGain < 0.70f) {
+                                expW /= (1.0f + 18.0f * gRow[ix][2]);
+                            }
+                            if (expW <= 1e-4f) continue;
+                        }
+                        const float val = valRaw * fEvGain;
+                        if (!isRef) {
+                            const int rIx = std::max(0, std::min(rawW - 2, (static_cast<int>(std::llround(static_cast<float>(ix) - dx)) & ~1))) + oddX;
+                            const int rIy = std::max(0, std::min(rawH - 2, (static_cast<int>(std::llround(static_cast<float>(iy) - dy)) & ~1))) + oddY;
+                            const float refV = refNorm[static_cast<size_t>(rIy) * rawW + rIx];
+                            if (refV < 0.85f && valRaw < 0.90f) {
+                                const float diff = std::abs(val - refV);
+                                const float tol = cfg.hdrBracket
+                                        ? (0.08f + 0.35f * std::min(refV, val))
+                                        : (0.05f + 0.25f * std::min(refV, val));
+                                if (diff > tol) {
+                                    const float over = (diff - tol) / tol;
+                                    expW *= clampf(std::exp(-over * over * (cfg.hdrBracket ? 2.5f : 3.0f)), 0.0f, 1.0f);
+                                    if (expW <= 1e-4f) continue;
+                                }
+                            }
+                        }
+                        const int chan = oddX ? chanOdd : chanEven;
+                        const int tx = std::max(0, std::min(rawW - 1, static_cast<int>(std::llround(static_cast<float>(ix) - dx))));
+                        const int ty = std::max(0, std::min(rawH - 1, static_cast<int>(std::llround(static_cast<float>(iy) - dy))));
+                        const float w = tileConf * expW;
+                        if (w > 1e-4f) {
+                            float* pix = tripodAcc.data() + (static_cast<size_t>(ty) * rawW + static_cast<size_t>(tx)) * 6u;
+                            pix[chan] += w * val;
+                            pix[3 + chan] += w;
+                        }
+                    }
+                }
+            }
+            cv::Mat tripodCamRgb1x(rawH, rawW, CV_32FC3);
+            for (int y = 0; y < rawH; ++y) {
+                const float* sp = tripodAcc.data() + static_cast<size_t>(y) * rawW * 6u;
+                const cv::Vec3f* rd = refDemosaic.ptr<cv::Vec3f>(y);
+                cv::Vec3f* dr = tripodCamRgb1x.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < rawW; ++x) {
+                    const float* p = sp + static_cast<size_t>(x) * 6u;
+                    dr[x] = cv::Vec3f(
+                        p[3] > 1e-4f ? (p[0] / p[3]) : rd[x][0] * refEvGain,
+                        p[4] > 1e-4f ? (p[1] / p[4]) : rd[x][1] * refEvGain,
+                        p[5] > 1e-4f ? (p[2] / p[5]) : rd[x][2] * refEvGain);
+                }
+            }
+            tripodAcc.clear();
+            tripodAcc.shrink_to_fit();
+
+            cv::resize(tripodCamRgb1x, tripodUpRgb, cv::Size(outW, outH), 0.0, 0.0, cv::INTER_LANCZOS4);
+            tripodCamRgb1x.release();
+            cv::Mat blurUp;
+            cv::GaussianBlur(tripodUpRgb, blurUp, cv::Size(0, 0), 1.0);
+            for (int y = 0; y < outH; ++y) {
+                cv::Vec3f* uRow = tripodUpRgb.ptr<cv::Vec3f>(y);
+                const cv::Vec3f* bRow = blurUp.ptr<cv::Vec3f>(y);
+                for (int x = 0; x < outW; ++x) {
+                    for (int c = 0; c < 3; ++c) {
+                        uRow[x][c] = std::max(0.0f, uRow[x][c] + 0.30f * (uRow[x][c] - bRow[x][c]));
+                    }
+                }
+            }
+        }
+
         std::vector<uint16_t> tmpBandU16;
         for (int oyBase = 0; oyBase < outH; oyBase += outBandH) {
             const int bandRows = std::min(outBandH, outH - oyBase);
-            std::fill(acc6.begin(), acc6.begin() + static_cast<size_t>(bandRows) * outW * 6u, 0.0f);
+            if (!useTripodPath) {
+                // Seed acc6 with edge-directed demosaiced reference prior (eliminates 4-px R/B gaps & zippering)
+                constexpr float kPriorW = 0.14f;
+                const float invScaleF = 1.0f / scaleF;
+                for (int r = 0; r < bandRows; ++r) {
+                    const float sy = clampf((static_cast<float>(oyBase + r) + 0.5f) * invScaleF - 0.5f, 0.0f, static_cast<float>(rawH - 1));
+                    const int y0 = static_cast<int>(std::floor(sy));
+                    const int y1 = std::min(rawH - 1, y0 + 1);
+                    const float ay = sy - static_cast<float>(y0);
+                    const cv::Vec3f* rd0 = refDemosaic.ptr<cv::Vec3f>(y0);
+                    const cv::Vec3f* rd1 = refDemosaic.ptr<cv::Vec3f>(y1);
+                    float* dst = acc6.data() + static_cast<size_t>(r) * outW * 6u;
+                    for (int ox = 0; ox < outW; ++ox) {
+                        const float sx = clampf((static_cast<float>(ox) + 0.5f) * invScaleF - 0.5f, 0.0f, static_cast<float>(rawW - 1));
+                        const int x0 = static_cast<int>(std::floor(sx));
+                        const int x1 = std::min(rawW - 1, x0 + 1);
+                        const float ax = sx - static_cast<float>(x0);
+                        const float w00 = (1.0f - ay) * (1.0f - ax);
+                        const float w10 = (1.0f - ay) * ax;
+                        const float w01 = ay * (1.0f - ax);
+                        const float w11 = ay * ax;
+                        const cv::Vec3f rgb = (rd0[x0] * w00 + rd0[x1] * w10 + rd1[x0] * w01 + rd1[x1] * w11) * refEvGain;
+                        float* p = dst + static_cast<size_t>(ox) * 6u;
+                        p[0] = kPriorW * rgb[0];
+                        p[1] = kPriorW * rgb[1];
+                        p[2] = kPriorW * rgb[2];
+                        p[3] = kPriorW;
+                        p[4] = kPriorW;
+                        p[5] = kPriorW;
+                    }
+                }
+            }
 
-            const int iyBand0 = std::max(0, static_cast<int>(std::floor(static_cast<float>(oyBase) / scaleF - splatPadIn)));
-            const int iyBand1 = std::min(rawH, static_cast<int>(std::ceil(static_cast<float>(oyBase + bandRows) / scaleF + splatPadIn)));
+            const int iyBand0 = std::max(0, static_cast<int>(std::floor(static_cast<float>(oyBase) / effSplatScaleF - splatPadIn)));
+            const int iyBand1 = std::min(rawH, static_cast<int>(std::ceil(static_cast<float>(oyBase + bandRows) / effSplatScaleF + splatPadIn)));
 
             // Disjoint output row sub-bands per thread -> ZERO synchronization overhead during accumulation!
             auto splatFrameParallel = [&](const uint16_t* bandU16Ptr, const float* normFullPtr, int fIdx) {
@@ -1611,17 +2018,25 @@ namespace motioncam {
                             }
 
                             const float val = valRaw * fEvGain;
-                            if (cfg.hdrBracket && !isRef) {
-                                // Shasta per-pixel spatial deghosting (exact same CFA channel at aligned reference coordinate)
+                            if (cfg.hdrBracket && scale >= 2 && fEvGain < 0.70f) {
+                                // Protect 2x fine edge/text sharpness from +2.5 EV long-exposure blur
+                                const float edgeStr = refGrad.ptr<cv::Vec3f>(iy)[ix][2];
+                                expW /= (1.0f + 18.0f * edgeStr);
+                                if (expW <= 1e-4f) continue;
+                            }
+                            if (!isRef) {
+                                // Per-pixel spatial deghosting (active for both HDR and non-HDR 48 MP+)
                                 const int rIx = std::max(0, std::min(rawW - 2, (static_cast<int>(std::llround(static_cast<float>(ix) - dx)) & ~1))) + oddX;
                                 const int rIy = std::max(0, std::min(rawH - 2, (static_cast<int>(std::llround(static_cast<float>(iy) - dy)) & ~1))) + oddY;
                                 const float refV = refNorm[static_cast<size_t>(rIy) * rawW + rIx];
                                 if (refV < 0.85f && valRaw < 0.90f) {
                                     const float diff = std::abs(val - refV);
-                                    const float tol = 0.08f + 0.35f * std::min(refV, val);
+                                    const float tol = cfg.hdrBracket
+                                            ? (0.08f + 0.35f * std::min(refV, val))
+                                            : (0.05f + 0.25f * std::min(refV, val));
                                     if (diff > tol) {
                                         const float over = (diff - tol) / tol;
-                                        expW *= clampf(std::exp(-over * over * 2.5f), 0.0f, 1.0f);
+                                        expW *= clampf(std::exp(-over * over * (cfg.hdrBracket ? 2.5f : 3.0f)), 0.0f, 1.0f);
                                         if (expW <= 1e-4f) continue;
                                     }
                                 }
@@ -1630,18 +2045,47 @@ namespace motioncam {
                             const float targetX = (static_cast<float>(ix) - dx) * scaleF;
                             const int cx0 = std::max(0, static_cast<int>(std::floor(targetX - splatRadiusOut)));
                             const int cx1 = std::min(outW - 1, static_cast<int>(std::ceil(targetX + splatRadiusOut)));
-                            for (int cy = cy0; cy <= cy1; ++cy) {
-                                const float wy = std::max(0.0f, 1.0f - splatSlope * std::abs(static_cast<float>(cy) - targetY));
-                                if (wy <= 1e-3f) continue;
-                                float* dRow = acc6.data() + static_cast<size_t>(cy - oyBase) * outW * 6u;
-                                const float confY = tileConf * wy * expW;
-                                for (int cx = cx0; cx <= cx1; ++cx) {
-                                    const float wx = std::max(0.0f, 1.0f - splatSlope * std::abs(static_cast<float>(cx) - targetX));
-                                    const float w = confY * wx;
-                                    if (w > 1e-4f) {
-                                        float* pix = dRow + static_cast<size_t>(cx) * 6u;
-                                        pix[chan] += w * val;
-                                        pix[3 + chan] += w;
+                            if (scale >= 2) {
+                                // Gradient-guided anisotropic Gaussian kernel (Wronski et al. style: crisp across edges, fills along edges)
+                                const cv::Vec3f grad = refGrad.ptr<cv::Vec3f>(iy)[ix];
+                                const float nx = grad[0], ny = grad[1], edgeStr = grad[2];
+                                const float tx = -ny, ty = nx;
+                                const float sigmaPerp = 0.85f - 0.35f * edgeStr;
+                                const float sigmaPara = 0.85f + 0.30f * edgeStr;
+                                const float inv2Perp2 = 0.5f / (sigmaPerp * sigmaPerp);
+                                const float inv2Para2 = 0.5f / (sigmaPara * sigmaPara);
+                                const float baseW = tileConf * expW;
+                                for (int cy = cy0; cy <= cy1; ++cy) {
+                                    const float ddy = static_cast<float>(cy) - targetY;
+                                    float* dRow = acc6.data() + static_cast<size_t>(cy - oyBase) * outW * 6u;
+                                    for (int cx = cx0; cx <= cx1; ++cx) {
+                                        const float ddx = static_cast<float>(cx) - targetX;
+                                        const float dPerp = ddx * nx + ddy * ny;
+                                        const float dPara = ddx * tx + ddy * ty;
+                                        const float exponent = dPerp * dPerp * inv2Perp2 + dPara * dPara * inv2Para2;
+                                        if (exponent > 6.5f) continue;
+                                        const float w = baseW * std::exp(-exponent);
+                                        if (w > 1e-4f) {
+                                            float* pix = dRow + static_cast<size_t>(cx) * 6u;
+                                            pix[chan] += w * val;
+                                            pix[3 + chan] += w;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (int cy = cy0; cy <= cy1; ++cy) {
+                                    const float wy = std::max(0.0f, 1.0f - splatSlope * std::abs(static_cast<float>(cy) - targetY));
+                                    if (wy <= 1e-3f) continue;
+                                    float* dRow = acc6.data() + static_cast<size_t>(cy - oyBase) * outW * 6u;
+                                    const float confY = tileConf * wy * expW;
+                                    for (int cx = cx0; cx <= cx1; ++cx) {
+                                        const float wx = std::max(0.0f, 1.0f - splatSlope * std::abs(static_cast<float>(cx) - targetX));
+                                        const float w = confY * wx;
+                                        if (w > 1e-4f) {
+                                            float* pix = dRow + static_cast<size_t>(cx) * 6u;
+                                            pix[chan] += w * val;
+                                            pix[3 + chan] += w;
+                                        }
                                     }
                                 }
                             }
@@ -1668,11 +2112,13 @@ namespace motioncam {
                 }
             };
 
-            splatFrameParallel(nullptr, refNorm.data(), refIdx);
-            for (int f = 0; f < numFrames; ++f) {
-                if (f == refIdx || !frames[f] || shifts[f].dx.size() != numTiles) continue;
-                if (unpackRowsToU16(*frames[f], iyBand0, iyBand1 - iyBand0, tmpBandU16)) {
-                    splatFrameParallel(tmpBandU16.data(), nullptr, f);
+            if (!useTripodPath) {
+                splatFrameParallel(nullptr, refNorm.data(), refIdx);
+                for (int f = 0; f < numFrames; ++f) {
+                    if (f == refIdx || !frames[f] || shifts[f].dx.size() != numTiles) continue;
+                    if (unpackRowsToU16(*frames[f], iyBand0, iyBand1 - iyBand0, tmpBandU16)) {
+                        splatFrameParallel(tmpBandU16.data(), nullptr, f);
+                    }
                 }
             }
 
@@ -1691,33 +2137,41 @@ namespace motioncam {
                     const int oy = oyBase + r;
                     const int iyApprox = oy / scale;
                     const float* sPix = acc6.data() + static_cast<size_t>(r) * outW * 6u;
+                    const cv::Vec3f* tRow = useTripodPath ? tripodUpRgb.ptr<cv::Vec3f>(oy) : nullptr;
                     uint16_t* dstRow = out.outLinearRgb16.ptr<uint16_t>(oy);
 
                     for (int ox = 0; ox < outW; ++ox) {
-                        const float* p = sPix + static_cast<size_t>(ox) * 6u;
-                        const int ixApprox = ox / scale;
-                        auto resolveChan = [&](int c) -> float {
-                            if (p[3 + c] > 0.005f) return p[c] / p[3 + c];
-                            float nSum = 0.0f, nW = 0.0f;
-                            for (int dr = -1; dr <= 1; ++dr) {
-                                const int nr = r + dr;
-                                if (nr < 0 || nr >= bandRows) continue;
-                                const float* nRow = acc6.data() + static_cast<size_t>(nr) * outW * 6u;
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    const int nx = ox + dx;
-                                    if (nx < 0 || nx >= outW) continue;
-                                    const float* np = nRow + static_cast<size_t>(nx) * 6u;
-                                    if (np[3 + c] > 0.005f) {
-                                        nSum += np[c];
-                                        nW += np[3 + c];
+                        float sr, sg, sb;
+                        if (tRow) {
+                            sr = tRow[ox][0];
+                            sg = tRow[ox][1];
+                            sb = tRow[ox][2];
+                        } else {
+                            const float* p = sPix + static_cast<size_t>(ox) * 6u;
+                            const int ixApprox = ox / scale;
+                            auto resolveChan = [&](int c) -> float {
+                                if (p[3 + c] > 0.005f) return p[c] / p[3 + c];
+                                float nSum = 0.0f, nW = 0.0f;
+                                for (int dr = -1; dr <= 1; ++dr) {
+                                    const int nr = r + dr;
+                                    if (nr < 0 || nr >= bandRows) continue;
+                                    const float* nRow = acc6.data() + static_cast<size_t>(nr) * outW * 6u;
+                                    for (int dx = -1; dx <= 1; ++dx) {
+                                        const int nx = ox + dx;
+                                        if (nx < 0 || nx >= outW) continue;
+                                        const float* np = nRow + static_cast<size_t>(nx) * 6u;
+                                        if (np[3 + c] > 0.005f) {
+                                            nSum += np[c];
+                                            nW += np[3 + c];
+                                        }
                                     }
                                 }
-                            }
-                            return (nW > 0.005f) ? (nSum / nW) : sampleRefBilinear(iyApprox, ixApprox, c);
-                        };
-                        float sr = resolveChan(0);
-                        float sg = resolveChan(1);
-                        float sb = resolveChan(2);
+                                return (nW > 0.005f) ? (nSum / nW) : sampleRefBilinear(iyApprox, ixApprox, c);
+                            };
+                            sr = resolveChan(0);
+                            sg = resolveChan(1);
+                            sb = resolveChan(2);
+                        }
 
                         const float hiMax = cfg.hdrBracket ? maxFrameEvGain : 1.0f;
                         const float rawPeakRatio = std::max(sr, std::max(sg, sb)) / std::max(1e-4f, hiMax);

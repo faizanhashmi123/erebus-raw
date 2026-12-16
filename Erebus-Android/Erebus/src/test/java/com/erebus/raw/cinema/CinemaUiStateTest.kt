@@ -1,6 +1,11 @@
 package com.erebus.raw.cinema
 
 import com.erebus.raw.capability.CameraCapabilityProbe
+import com.erebus.raw.capability.CameraDeviceCapability
+import com.erebus.raw.capability.DeviceCapabilityReport
+import com.erebus.raw.capability.FeatureGate
+import com.erebus.raw.capability.HighSpeedVideoConfig
+import com.erebus.raw.capability.LogEncoderCapability
 import com.erebus.raw.capability.StorageCapability
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,5 +176,152 @@ class CinemaUiStateTest {
         assertTrue(monRows.contains("mon_curve"))
         assertTrue(monRows.contains("mon_rec709"))
         assertTrue(recRows.first { it.id == "rec_compression" }.value.contains("ZSTD"))
+    }
+
+    @Test
+    fun logVideoResolutionChipAndRecordingBytes() {
+        val logFull = CinemaUiState(
+            captureMode = CaptureMode.LOG_VIDEO,
+            width = 4000,
+            height = 3000,
+            logVideoResolution = LogVideoResolution.FULL_SENSOR
+        )
+        assertEquals("Full", logFull.formatResolutionChipLabel())
+        assertEquals("4K", logFull.copy(logVideoResolution = LogVideoResolution.UHD_4K).formatResolutionChipLabel())
+        assertEquals("1080p", logFull.copy(logVideoResolution = LogVideoResolution.FHD_1080).formatResolutionChipLabel())
+        assertEquals("512 B", logFull.copy(recordingBytesWritten = 512L).formatRecordingBytesLabel())
+        assertEquals("25 MB", logFull.copy(recordingBytesWritten = 25L * 1048576L).formatRecordingBytesLabel())
+        assertEquals("1.50 GB", logFull.copy(recordingBytesWritten = (1.5 * 1073741824.0).toLong()).formatRecordingBytesLabel())
+    }
+
+    @Test
+    fun normalModeResolutionFps60AndCleanFilterList() {
+        // 1. NORMAL mode selection, resolution pills (1080p / 4K), and 4K 60fps support
+        val normBase = CinemaUiState(
+            cameraId = "0",
+            captureMode = CaptureMode.NORMAL,
+            fps = 60.0,
+            normalVideoResolution = NormalVideoResolution.UHD_4K
+        )
+        assertEquals("4K", normBase.formatResolutionChipLabel())
+        assertEquals("1080p", normBase.copy(normalVideoResolution = NormalVideoResolution.FHD_1080).formatResolutionChipLabel())
+        assertEquals("STD · 60p · 8-bit", normBase.formatBadgeText())
+
+        val encCap = LogEncoderCapability(
+            hevc10BitSupported = true,
+            hevcCodecName = "c2.qti.hevc.encoder",
+            hevcMaxWidth = 3840,
+            hevcMaxHeight = 2160,
+            h264Supported = true,
+            h264CodecName = "c2.qti.avc.encoder",
+            h264MaxWidth = 3840,
+            h264MaxHeight = 2160,
+            h264MaxFps1080 = 60.0,
+            h264MaxFps4k = 60.0
+        )
+        val camCap = CameraDeviceCapability(
+            cameraId = "0",
+            isLogicalMultiCamera = false,
+            physicalCameraIds = emptyList(),
+            parentLogicalCameraId = null,
+            lensFacing = "BACK",
+            hardwareLevel = "FULL",
+            capabilities = listOf("RAW"),
+            supportsRawSensor = true,
+            rawFormatsAndSizes = emptyList(),
+            aeTargetFpsRanges = listOf(15 to 30, 30 to 60, 60 to 60),
+            supportedCinemaFps = listOf(24.0, 30.0, 60.0),
+            sensorTimestampSource = "REALTIME",
+            isTimestampRealtime = true,
+            blackLevelPattern = listOf(64, 64, 64, 64),
+            whiteLevel = 1023,
+            cfaPattern = "RGGB",
+            colorMatrices = null,
+            isoMin = 100,
+            isoMax = 6400,
+            exposureTimeMinNs = 10_000L,
+            exposureTimeMaxNs = 1_000_000_000L,
+            maxFrameDurationNs = 1_000_000_000L,
+            minimumFocusDistanceDiopters = 10f,
+            hyperfocalDistanceDiopters = 0.2f,
+            focusDistanceCalibration = "CALIBRATED",
+            availableApertures = listOf(1.8f),
+            availableFocalLengths = listOf(4.75f),
+            availableOisModes = listOf(0, 1),
+            activeArrayWidth = 4000,
+            activeArrayHeight = 3000,
+            pixelArrayWidth = 4000,
+            pixelArrayHeight = 3000,
+            sensorOrientationDeg = 90,
+            aeLockAvailable = true,
+            awbLockAvailable = true,
+            manualSensorAvailable = true,
+            manualPostProcessingAvailable = true,
+            gatingReasons = emptyList(),
+            highSpeedVideoConfigs = listOf(HighSpeedVideoConfig(1920, 1080, 60, 60)),
+            rawMaxFps = 30.0,
+            surface1080MaxFps = 60.0,
+            surface4kMaxFps = 60.0
+        )
+        val report = DeviceCapabilityReport(
+            generatedIsoUtc = "2026-12-16T00:00:00Z",
+            deviceManufacturer = "OnePlus",
+            deviceModel = "LE2101",
+            androidRelease = "14",
+            sdkInt = 34,
+            abis = listOf("arm64-v8a"),
+            totalRamBytes = 8_000_000_000L,
+            glesVersion = "3.0",
+            cameras = listOf(camCap),
+            audioInputs = emptyList(),
+            imuSensors = emptyList(),
+            storage = StorageCapability("/tmp", 10_000_000_000L, 100_000_000_000L, null, false),
+            featureGate = FeatureGate(
+                rawVideoSupported = true,
+                selectedCameraId = "0",
+                maxSupportedRawSize = "4000x3000",
+                allowedCinemaFps = listOf(24.0, 30.0, 60.0),
+                manualControlsSupported = true,
+                manualFocusSupported = true,
+                aeLockSupported = true,
+                awbLockSupported = true,
+                oisSupported = true,
+                timestampRealtimeOk = true,
+                imuAvailable = true,
+                audioInputAvailable = true,
+                glesMajorVersion = 3,
+                warnings = emptyList(),
+                disabledReasons = emptyMap(),
+                logVideoEncoder = encCap
+            )
+        )
+        val fps4k = DynamicCapabilityResolver.availableFpsFor(normBase, report)
+        val fps1080 = DynamicCapabilityResolver.availableFpsFor(
+            normBase.copy(normalVideoResolution = NormalVideoResolution.FHD_1080),
+            report
+        )
+        assertTrue(fps4k.contains(60.0))
+        assertTrue(fps1080.contains(60.0))
+
+        // 2. RAW VIDEO no longer carries companion MP4 option
+        val rawFieldNames = CinemaUiState::class.java.declaredFields.map { it.name }
+        assertFalse(rawFieldNames.contains("rawVideoSaveLutMp4"))
+
+        // 3. NORMAL mode excludes ALL Log curves (DWG, F-Log2, S-Log3, etc.) while keeping Rec.709, 35mm filters, and user LUTs
+        val normalCurves = DynamicCapabilityResolver.availableCurvesFor(CaptureMode.NORMAL)
+        assertEquals(listOf(PreviewCurve.REC709), normalCurves)
+        assertFalse(normalCurves.contains(PreviewCurve.SONY_SLOG3))
+        assertFalse(normalCurves.contains(PreviewCurve.FUJI_FLOG2))
+        assertFalse(normalCurves.contains(PreviewCurve.DAVINCI_INTERMEDIATE))
+        assertTrue(PhotoFilterCatalog.FILTERS.isNotEmpty())
+        assertEquals("Standard", normBase.homeTileDisplayValue(ParameterTile.LUT))
+        assertEquals(ControlStateKind.DEFAULT, normBase.controlState(ParameterTile.LUT))
+        val normFiltered = normBase.copy(normalFilterEnabled = true, selectedNormalFilterId = PhotoFilterCatalog.FILTERS.first().id)
+        assertEquals(ControlStateKind.MANUAL, normFiltered.controlState(ParameterTile.LUT))
+        val normCustomLut = normBase.copy(lutEnabled = true, lutName = "MyLut")
+        assertEquals("MyLut", normCustomLut.homeTileDisplayValue(ParameterTile.LUT))
+        assertEquals(ControlStateKind.MANUAL, normCustomLut.controlState(ParameterTile.LUT))
+        // LOG VIDEO still retains all 12 curves
+        assertEquals(PreviewCurve.entries.size, DynamicCapabilityResolver.availableCurvesFor(CaptureMode.LOG_VIDEO).size)
     }
 }

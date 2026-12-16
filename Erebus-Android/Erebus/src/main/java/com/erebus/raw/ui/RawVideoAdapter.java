@@ -369,6 +369,8 @@ public class RawVideoAdapter extends RecyclerView.Adapter<RawVideoAdapter.ViewHo
             String curveLabel = "LOG";
             String codecLabel = "MP4";
             String colorNote = "Sidecar metadata";
+            boolean isNormalMode = entry.getName() != null
+                    && entry.getName().toUpperCase(Locale.US).contains("_NORMAL");
             int width = 0;
             int height = 0;
             float fps = 0f;
@@ -386,6 +388,9 @@ public class RawVideoAdapter extends RecyclerView.Adapter<RawVideoAdapter.ViewHo
                         int n;
                         while ((n = is.read(tmp)) > 0) buf.write(tmp, 0, n);
                         JSONObject obj = new JSONObject(buf.toString(StandardCharsets.UTF_8.name()));
+                        if ("NORMAL".equalsIgnoreCase(obj.optString("mode", ""))) {
+                            isNormalMode = true;
+                        }
                         curveLabel = obj.optString("logCurveLabel", curveLabel);
                         bitDepth = obj.optInt("bitDepth", 8);
                         String mime = obj.optString("codecMime", "");
@@ -436,10 +441,12 @@ public class RawVideoAdapter extends RecyclerView.Adapter<RawVideoAdapter.ViewHo
             final float fFps = fps;
             final int fBits = bitDepth;
             final Bitmap fThumb = thumb;
+            final boolean fNormal = isNormalMode;
             final String fSummary = summary;
 
             new Handler(Looper.getMainLooper()).post(() -> {
                 entry.setLogVideoInfo(fCurve, fCodec, fNote, fDur, fW, fH, fFps, fBits);
+                if (fNormal) entry.setIsNormalVideo(true);
                 if (fSummary != null) entry.setCaptureDetailsSummary(fSummary);
                 if (fThumb != null) item.previewImages = Collections.singletonList(fThumb);
                 int idx = mItems.indexOf(item);

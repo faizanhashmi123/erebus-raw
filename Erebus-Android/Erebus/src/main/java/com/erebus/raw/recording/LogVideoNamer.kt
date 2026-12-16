@@ -95,6 +95,11 @@ object LogVideoNamer {
         return cleaned.ifEmpty { "LOG" }
     }
 
+    fun buildNormalFilenames(clipPrefix: String): Triple<String, String, String> {
+        val fullStem = "${clipPrefix}_NORMAL_H264"
+        return Triple(fullStem, "$fullStem.mp4", "$fullStem.json")
+    }
+
     fun buildBaseAndFilenames(
         clipPrefix: String,
         curveToken: String,

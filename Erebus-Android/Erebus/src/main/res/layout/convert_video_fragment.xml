@@ -146,6 +146,24 @@
                     android:textColor="@color/erebus_text_secondary" />
 
                 <TextView
+                    android:id="@+id/filterNormalChip"
+                    style="@style/Erebus.Text.TileValue"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:minHeight="34dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_erebus_pill"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingStart="16dp"
+                    android:paddingTop="6dp"
+                    android:paddingEnd="16dp"
+                    android:paddingBottom="6dp"
+                    android:text="Normal"
+                    android:textColor="@color/erebus_text_secondary" />
+
+                <TextView
                     android:id="@+id/filterPhotoChip"
                     style="@style/Erebus.Text.TileValue"
                     android:layout_width="wrap_content"

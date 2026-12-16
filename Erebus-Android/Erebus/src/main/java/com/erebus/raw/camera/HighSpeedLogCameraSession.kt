@@ -42,6 +42,7 @@ class HighSpeedLogCameraSession(
     private val cameraId: String,
     private val config: HighSpeedVideoConfig,
     private val sharedHandler: Handler? = null,
+    private val useConstrainedHighSpeed: Boolean = true,
     private val onReady: () -> Unit,
     private val onFailed: (String) -> Unit
 ) {
@@ -52,6 +53,7 @@ class HighSpeedLogCameraSession(
     private var ownedThread: HandlerThread? = null
     private var handler: Handler? = null
     private var cameraDevice: CameraDevice? = null
+    private var regularSession: CameraCaptureSession? = null
     private var highSpeedSession: CameraConstrainedHighSpeedCaptureSession? = null
     private var outputSurface: Surface? = null
     private var onClosedCallback: (() -> Unit)? = null
@@ -164,12 +166,15 @@ class HighSpeedLogCameraSession(
         this.aeLocked = aeLocked
         this.awbLocked = awbLocked
         val dev = cameraDevice ?: return
-        val sess = highSpeedSession ?: return
+        val hs = highSpeedSession
+        val reg = regularSession
+        if (hs == null && reg == null) return
         val surf = outputSurface ?: return
         val h = handler ?: return
         h.post {
             if (!closed) {
-                applyRepeatingBurst(dev, sess, surf, h)
+                if (hs != null) applyRepeatingBurst(dev, hs, surf, h)
+                else if (reg != null) applyRegularRepeating(dev, reg, surf, h)
             }
         }
     }
@@ -185,6 +190,9 @@ class HighSpeedLogCameraSession(
             closed = true
             val dev = cameraDevice
             onClosedCallback = onClosed
+            runCatching { regularSession?.stopRepeating() }
+            runCatching { regularSession?.close() }
+            regularSession = null
             runCatching { highSpeedSession?.stopRepeating() }
             runCatching { highSpeedSession?.close() }
             highSpeedSession = null
@@ -208,14 +216,21 @@ class HighSpeedLogCameraSession(
                     runCatching { session.close() }
                     return
                 }
-                val hs = session as? CameraConstrainedHighSpeedCaptureSession
-                if (hs == null) {
-                    onFailed("Camera did not return high-speed session")
-                    return
-                }
-                highSpeedSession = hs
-                if (applyRepeatingBurst(camera, hs, surf, h)) {
-                    onReady()
+                if (useConstrainedHighSpeed) {
+                    val hs = session as? CameraConstrainedHighSpeedCaptureSession
+                    if (hs == null) {
+                        onFailed("Camera did not return high-speed session")
+                        return
+                    }
+                    highSpeedSession = hs
+                    if (applyRepeatingBurst(camera, hs, surf, h)) {
+                        onReady()
+                    }
+                } else {
+                    regularSession = session
+                    if (applyRegularRepeating(camera, session, surf, h)) {
+                        onReady()
+                    }
                 }
             }
 
@@ -228,21 +243,89 @@ class HighSpeedLogCameraSession(
         }
 
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val cfg = SessionConfiguration(
-                    SessionConfiguration.SESSION_HIGH_SPEED,
-                    listOf(OutputConfiguration(surf)),
-                    { r -> h.post(r) },
-                    stateCallback
-                )
-                camera.createCaptureSession(cfg)
+            if (useConstrainedHighSpeed) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val cfg = SessionConfiguration(
+                        SessionConfiguration.SESSION_HIGH_SPEED,
+                        listOf(OutputConfiguration(surf)),
+                        { r -> h.post(r) },
+                        stateCallback
+                    )
+                    camera.createCaptureSession(cfg)
+                } else {
+                    @Suppress("DEPRECATION")
+                    camera.createConstrainedHighSpeedCaptureSession(listOf(surf), stateCallback, h)
+                }
             } else {
-                @Suppress("DEPRECATION")
-                camera.createConstrainedHighSpeedCaptureSession(listOf(surf), stateCallback, h)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val cfg = SessionConfiguration(
+                        SessionConfiguration.SESSION_REGULAR,
+                        listOf(OutputConfiguration(surf)),
+                        { r -> h.post(r) },
+                        stateCallback
+                    )
+                    camera.createCaptureSession(cfg)
+                } else {
+                    @Suppress("DEPRECATION")
+                    camera.createCaptureSession(listOf(surf), stateCallback, h)
+                }
             }
         }.onFailure { err ->
             onFailed("High-speed session creation threw: ${err.message}")
         }
+    }
+
+    private fun applyRegularRepeating(
+        camera: CameraDevice,
+        session: CameraCaptureSession,
+        surf: Surface,
+        h: Handler
+    ): Boolean {
+        val ranges = listOf(
+            Range(config.fpsMax, config.fpsMax),
+            Range(config.fpsMin, config.fpsMax),
+            Range(30, config.fpsMax)
+        )
+        for (fpsRange in ranges) {
+            val ok = runCatching {
+                if (closed) return false
+                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                builder.addTarget(surf)
+                builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                if (autoExposure) {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+                } else {
+                    val maxPeriodNs = (1_000_000_000.0 / config.fpsMax.coerceAtLeast(30)).roundToLong()
+                    val clampedExp = exposureNs.coerceIn(100_000L, maxPeriodNs)
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExp)
+                    builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(50, 6400))
+                }
+                builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, awbLocked)
+                if (autoFocus) {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters.coerceAtLeast(0f))
+                }
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    if (oisEnabled) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+                session.setRepeatingRequest(builder.build(), null, h)
+                ErebusLogger.i(TAG, "Standard OES video active: ${config.width}x${config.height} range=[${fpsRange.lower},${fpsRange.upper}]")
+                true
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        if (!closed) {
+            onFailed("Unable to start video at ${config.width}x${config.height}@${config.fpsMax} fps")
+        }
+        return false
     }
 
     private fun applyRepeatingBurst(

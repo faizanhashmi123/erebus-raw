@@ -83,7 +83,9 @@ object CameraCapabilityProbe {
         val manualPostProcessingAvailable: Boolean,
         val physicalWidthMm: Float = 0f,
         val physicalHeightMm: Float = 0f,
-        val highSpeedVideoConfigs: List<HighSpeedVideoConfig> = emptyList()
+        val highSpeedVideoConfigs: List<HighSpeedVideoConfig> = emptyList(),
+        val surface1080MaxFps: Double = 0.0,
+        val surface4kMaxFps: Double = 0.0
     )
 
     fun evaluateCameraSnapshot(snapshot: RawCameraSnapshot): CameraDeviceCapability {
@@ -198,6 +200,8 @@ object CameraCapabilityProbe {
             physicalHeightMm = snapshot.physicalHeightMm,
             highSpeedVideoConfigs = snapshot.highSpeedVideoConfigs,
             rawMaxFps = effectiveRawMaxFps,
+            surface1080MaxFps = snapshot.surface1080MaxFps,
+            surface4kMaxFps = snapshot.surface4kMaxFps,
             isMonochrome = isMonochrome,
             isDepthOnly = isDepthOnly,
             hiddenFromLensRow = hiddenFromLensRow
@@ -526,8 +530,20 @@ object CameraCapabilityProbe {
 
         val rawSizes = mutableListOf<RawSizeCapability>()
         val highSpeedConfigs = mutableListOf<HighSpeedVideoConfig>()
+        var surface1080Max = 0.0
+        var surface4kMax = 0.0
         val configMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         if (configMap != null) {
+            val texSizes = runCatching { configMap.getOutputSizes(android.graphics.SurfaceTexture::class.java) }.getOrNull() ?: emptyArray()
+            for (sz in texSizes) {
+                val minDur = runCatching { configMap.getOutputMinFrameDuration(android.graphics.SurfaceTexture::class.java, sz) }.getOrDefault(0L)
+                val maxFps = if (minDur > 0L) 1_000_000_000.0 / minDur.toDouble() else 0.0
+                if (sz.width >= 3800 && sz.height >= 2100) {
+                    surface4kMax = maxOf(surface4kMax, maxFps)
+                } else if (sz.width >= 1900 && sz.height >= 1080) {
+                    surface1080Max = maxOf(surface1080Max, maxFps)
+                }
+            }
             val rawFormats = listOf(
                 ImageFormat.RAW_SENSOR to "RAW_SENSOR",
                 ImageFormat.RAW10 to "RAW10",
@@ -671,7 +687,9 @@ object CameraCapabilityProbe {
             manualPostProcessingAvailable = capsArr.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING),
             physicalWidthMm = physicalSize?.width ?: 0f,
             physicalHeightMm = physicalSize?.height ?: 0f,
-            highSpeedVideoConfigs = highSpeedConfigs
+            highSpeedVideoConfigs = highSpeedConfigs,
+            surface1080MaxFps = surface1080Max,
+            surface4kMaxFps = surface4kMax
         )
     }
 

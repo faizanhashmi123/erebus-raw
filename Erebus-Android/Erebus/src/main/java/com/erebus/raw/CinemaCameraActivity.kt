@@ -61,6 +61,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.Space
 import android.widget.TextView
 import android.widget.Toast
@@ -116,6 +117,7 @@ import com.erebus.raw.cinema.LogBitratePreset
 import com.erebus.raw.cinema.LogVideoCodec
 import com.erebus.raw.cinema.LogVideoContainer
 import com.erebus.raw.cinema.LogVideoResolution
+import com.erebus.raw.cinema.NormalVideoResolution
 import com.erebus.raw.cinema.LookCardBitmapPair
 import com.erebus.raw.cinema.LookThumbnailGenerator
 import com.erebus.raw.cinema.MenuRowItem
@@ -202,6 +204,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         private const val KEY_PHOTO_HDR_BRACKET = "photo_hdr_bracket"
         private const val KEY_ANTI_FLICKER_50HZ = "anti_flicker_50hz"
         private const val KEY_KEEP_BURST_FRAMES = "keep_burst_frames"
+        private const val KEY_NORMAL_RES = "normal_video_res"
+        private const val KEY_NORMAL_FILTER_ENABLED = "normal_filter_enabled"
+        private const val KEY_NORMAL_FILTER_ID = "normal_filter_id"
         private const val KEY_PHOTO_FILTER_ENABLED = "photo_filter_enabled"
         private const val MERGE_NOTIF_CHANNEL_ID = "erebus_superres_merge"
         private const val MERGE_NOTIF_ID = 4802
@@ -285,6 +290,11 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var logVideoSafDoc: DocumentFile? = null
     private var logVideoSafDir: DocumentFile? = null
     private var logVideoSidecarJson: String? = null
+    private var rawRecordingLocalFile: File? = null
+    private var rawRecordingSafDoc: DocumentFile? = null
+    private var zoomScrubActive: Boolean = false
+    private var zoomScrubStartY: Float = 0f
+    private var zoomScrubStartRatio: Float = 1.0f
     private var photoTimerRunnable: Runnable? = null
     private lateinit var presetManager: CameraPresetManager
     private var thermalListener: Any? = null
@@ -313,7 +323,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var lookCardBitmaps: Map<String, LookCardBitmapPair> = emptyMap()
     private var lookBitmapsPhotoId: ReferencePhotoId? = null
     private var lookBitmapsCurve: PreviewCurve? = null
-    private var builtStripIsPhotoFilter: Boolean? = null
+    private var builtStripMode: CaptureMode? = null
     private var builtStripLutCount: Int = -1
     private var dialEditWbTintMode = false
     private var activePhotoFilterLut: CubeLut3D? = null
@@ -340,7 +350,12 @@ class CinemaCameraActivity : AppCompatActivity(),
     private lateinit var recordingTimecodeGroup: View
     private lateinit var timecodeText: TextView
     private lateinit var recordRateText: TextView
+    private lateinit var storageStatusGroup: View
     private lateinit var storageTelemetryTexts: LinearLayout
+    private lateinit var recordingZoomContainer: View
+    private lateinit var recordingZoomValueText: TextView
+    private lateinit var recordingZoomSeekBar: SeekBar
+    private lateinit var recordingZoomResetBtn: TextView
     private lateinit var mediaRemainingText: TextView
     private lateinit var storageIcon: ImageView
     private lateinit var batteryTempText: TextView
@@ -443,12 +458,15 @@ class CinemaCameraActivity : AppCompatActivity(),
     private lateinit var modeRawPhotoWrap: View
     private lateinit var modeRawVideoWrap: View
     private lateinit var modeLogVideoWrap: View
+    private lateinit var modeNormalWrap: View
     private lateinit var modeRawPhotoBtn: TextView
     private lateinit var modeRawVideoBtn: TextView
     private lateinit var modeLogVideoBtn: TextView
+    private lateinit var modeNormalBtn: TextView
     private lateinit var modeRawPhotoDot: View
     private lateinit var modeRawVideoDot: View
     private lateinit var modeLogVideoDot: View
+    private lateinit var modeNormalDot: View
 
     private lateinit var actionStrip: LinearLayout
     private lateinit var lastClipBtn: View
@@ -551,7 +569,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                         customLut = entry.lut
                         uploadedRendererLutTag = "custom:${entry.id}:${entry.versionHash}"
                         glRenderer?.setCubeLut(entry.lut)
-                        uiState = uiState.copy(lutEnabled = true, lutName = entry.title)
+                        uiState = uiState.copy(lutEnabled = true, lutName = entry.title, normalFilterEnabled = false)
                         persistMonitoringPrefs()
                         builtStripLutCount = -1
                         renderState()
@@ -786,9 +804,12 @@ class CinemaCameraActivity : AppCompatActivity(),
         val memAvailMb = memInfo.availMem / (1024.0 * 1024.0)
         val safeMaxScale = PhotoSuperResMath.computeSafeMaxSuperResScale(memTotalMb, memAvailMb)
         val savedPhotoFmt = PhotoOutputFormat.fromId(prefs.getString(KEY_PHOTO_OUTPUT_FORMAT, PhotoOutputFormat.RAW.id))
-        val savedResMode = PhotoResolutionMode.entries.firstOrNull {
+        val rawSavedResMode = PhotoResolutionMode.entries.firstOrNull {
             it.name == prefs.getString(KEY_PHOTO_RES_MODE, PhotoResolutionMode.SINGLE_12MP.name)
         } ?: PhotoResolutionMode.SINGLE_12MP
+        val savedResMode = if (rawSavedResMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
+            PhotoResolutionMode.MERGE_12MP_PLUS
+        } else rawSavedResMode
         val savedMergeFrames = PhotoMergeFrames.entries.firstOrNull {
             it.name == prefs.getString(KEY_PHOTO_MERGE_FRAMES, PhotoMergeFrames.MEDIUM.name)
         } ?: PhotoMergeFrames.MEDIUM
@@ -796,6 +817,12 @@ class CinemaCameraActivity : AppCompatActivity(),
         val savedHdrBracket = prefs.getBoolean(KEY_PHOTO_HDR_BRACKET, false)
         val savedAntiFlicker = prefs.getBoolean(KEY_ANTI_FLICKER_50HZ, false)
         val savedKeepBurst = prefs.getBoolean(KEY_KEEP_BURST_FRAMES, false)
+        val savedNormalRes = NormalVideoResolution.entries.firstOrNull {
+            it.name == prefs.getString(KEY_NORMAL_RES, NormalVideoResolution.UHD_4K.name)
+        } ?: NormalVideoResolution.UHD_4K
+        val savedNormalFilterEnabled = prefs.getBoolean(KEY_NORMAL_FILTER_ENABLED, false)
+        val savedNormalFilterId = prefs.getString(KEY_NORMAL_FILTER_ID, PhotoFilterCatalog.DEFAULT_FILTER_ID)
+            ?: PhotoFilterCatalog.DEFAULT_FILTER_ID
         val savedFilterEnabled = prefs.getBoolean(KEY_PHOTO_FILTER_ENABLED, false)
         val savedFilterId = prefs.getString(KEY_PHOTO_FILTER_ID, PhotoFilterCatalog.DEFAULT_FILTER_ID)
             ?: PhotoFilterCatalog.DEFAULT_FILTER_ID
@@ -840,6 +867,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             photoHdrBracketEnabled = savedHdrBracket,
             antiFlicker50HzEnabled = savedAntiFlicker,
             keepBurstFramesEnabled = savedKeepBurst,
+            normalVideoResolution = savedNormalRes,
+            normalFilterEnabled = savedNormalFilterEnabled,
+            selectedNormalFilterId = savedNormalFilterId,
             photoFilterEnabled = savedFilterEnabled,
             selectedPhotoFilterId = savedFilterId,
             cropPreset = savedCropPreset,
@@ -951,6 +981,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             .putBoolean(KEY_PHOTO_HDR_BRACKET, uiState.photoHdrBracketEnabled)
             .putBoolean(KEY_ANTI_FLICKER_50HZ, uiState.antiFlicker50HzEnabled)
             .putBoolean(KEY_KEEP_BURST_FRAMES, uiState.keepBurstFramesEnabled)
+            .putString(KEY_NORMAL_RES, uiState.normalVideoResolution.name)
+            .putBoolean(KEY_NORMAL_FILTER_ENABLED, uiState.normalFilterEnabled)
+            .putString(KEY_NORMAL_FILTER_ID, uiState.selectedNormalFilterId)
             .putString(KEY_CROP_PRESET, uiState.cropPreset.name)
             .putBoolean(KEY_CROP_BURN, uiState.burnCropIntoExport)
             .putBoolean(KEY_UI_SOUNDS, uiState.uiSoundsEnabled)
@@ -1061,7 +1094,12 @@ class CinemaCameraActivity : AppCompatActivity(),
         recordingTimecodeGroup = findViewById(R.id.recordingTimecodeGroup)
         timecodeText = findViewById(R.id.timecodeText)
         recordRateText = findViewById(R.id.recordRateText)
+        storageStatusGroup = findViewById(R.id.storageStatusGroup)
         storageTelemetryTexts = findViewById(R.id.storageTelemetryTexts)
+        recordingZoomContainer = findViewById(R.id.recordingZoomContainer)
+        recordingZoomValueText = findViewById(R.id.recordingZoomValueText)
+        recordingZoomSeekBar = findViewById(R.id.recordingZoomSeekBar)
+        recordingZoomResetBtn = findViewById(R.id.recordingZoomResetBtn)
         mediaRemainingText = findViewById(R.id.mediaRemainingText)
         storageIcon = findViewById(R.id.storageIcon)
         batteryTempText = findViewById(R.id.batteryTempText)
@@ -1179,12 +1217,15 @@ class CinemaCameraActivity : AppCompatActivity(),
         modeRawPhotoWrap = findViewById(R.id.modeRawPhotoWrap)
         modeRawVideoWrap = findViewById(R.id.modeRawVideoWrap)
         modeLogVideoWrap = findViewById(R.id.modeLogVideoWrap)
+        modeNormalWrap = findViewById(R.id.modeNormalWrap)
         modeRawPhotoBtn = findViewById(R.id.modeRawPhotoBtn)
         modeRawVideoBtn = findViewById(R.id.modeRawVideoBtn)
         modeLogVideoBtn = findViewById(R.id.modeLogVideoBtn)
+        modeNormalBtn = findViewById(R.id.modeNormalBtn)
         modeRawPhotoDot = findViewById(R.id.modeRawPhotoDot)
         modeRawVideoDot = findViewById(R.id.modeRawVideoDot)
         modeLogVideoDot = findViewById(R.id.modeLogVideoDot)
+        modeNormalDot = findViewById(R.id.modeNormalDot)
 
         actionStrip = findViewById(R.id.actionStrip)
         lastClipBtn = findViewById(R.id.lastClipBtn)
@@ -1221,14 +1262,54 @@ class CinemaCameraActivity : AppCompatActivity(),
         // Swipes on live picture: Horizontal switches mode (220ms); Vertical hides/restores all overlays
         var downX = 0f
         var downY = 0f
+        recordingZoomSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val nextZoom = (1.0f + (progress / 100f)).coerceIn(1.0f, 5.0f)
+                uiState = uiState.copy(zoomRatio = nextZoom)
+                recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
+                recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
+                pushGlMonitoringState()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        recordingZoomResetBtn.setOnClickListener {
+            uiState = uiState.copy(zoomRatio = 1.0f)
+            soundFx.playTick(recordingZoomResetBtn)
+            pushGlMonitoringState()
+            renderState()
+        }
+
         viewfinderSurfaceHost.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = event.x
                     downY = event.y
+                    val onEdge = v.width > 0 && (event.x < v.width * 0.25f || event.x > v.width * 0.75f)
+                    zoomScrubActive = uiState.isRecording && onEdge
+                    zoomScrubStartY = event.y
+                    zoomScrubStartRatio = uiState.zoomRatio
                     true
                 }
+                MotionEvent.ACTION_MOVE -> {
+                    if (zoomScrubActive && uiState.isRecording && v.height > 0) {
+                        val deltaY = zoomScrubStartY - event.y
+                        val nextZoom = (zoomScrubStartRatio + (deltaY / (v.height * 0.45f)) * 4.0f).coerceIn(1.0f, 5.0f)
+                        uiState = uiState.copy(zoomRatio = nextZoom)
+                        recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
+                        recordingZoomSeekBar.progress = ((nextZoom - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
+                        recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
+                        pushGlMonitoringState()
+                        true
+                    } else {
+                        false
+                    }
+                }
                 MotionEvent.ACTION_UP -> {
+                    val wasZoomScrub = zoomScrubActive && abs(event.y - zoomScrubStartY) > 18f
+                    zoomScrubActive = false
+                    if (wasZoomScrub) return@setOnTouchListener true
                     val dx = event.x - downX
                     val dy = event.y - downY
                     when {
@@ -1297,6 +1378,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         attachModeWrapTouch(modeRawPhotoWrap, modeRawPhotoBtn, CaptureMode.RAW_PHOTO)
         attachModeWrapTouch(modeRawVideoWrap, modeRawVideoBtn, CaptureMode.RAW_VIDEO)
         attachModeWrapTouch(modeLogVideoWrap, modeLogVideoBtn, CaptureMode.LOG_VIDEO)
+        attachModeWrapTouch(modeNormalWrap, modeNormalBtn, CaptureMode.NORMAL)
 
         chipResolutionBtn.setOnClickListener { toggleFormatChip(FormatChipKind.RESOLUTION) }
         chipFpsBtn.setOnClickListener { toggleFormatChip(FormatChipKind.FPS) }
@@ -1385,10 +1467,23 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         lookMonitorRec709Btn.setOnClickListener {
             soundFx.playTick(it)
-            if (uiState.captureMode == CaptureMode.RAW_PHOTO) {
-                togglePhotoFilterEnabled()
-            } else {
-                toggleMonitoringFlag { copy(monitorAsRec709 = !monitorAsRec709) }
+            when (uiState.captureMode) {
+                CaptureMode.RAW_PHOTO -> togglePhotoFilterEnabled()
+                CaptureMode.NORMAL -> {
+                    if (uiState.lutEnabled) {
+                        uiState = uiState.copy(lutEnabled = false, normalFilterEnabled = false)
+                    } else {
+                        val next = !uiState.normalFilterEnabled
+                        uiState = uiState.copy(
+                            normalFilterEnabled = next,
+                            selectedNormalFilterId = if (uiState.selectedNormalFilterId == "standard") PhotoFilterCatalog.DEFAULT_FILTER_ID else uiState.selectedNormalFilterId
+                        )
+                        if (next) ensureActivePhotoFilterLutLoaded(PhotoFilterCatalog.findById(uiState.selectedNormalFilterId))
+                    }
+                    persistMonitoringPrefs()
+                    refreshLutUiFast()
+                }
+                else -> toggleMonitoringFlag { copy(monitorAsRec709 = !monitorAsRec709) }
             }
         }
         monitorHideAllBtn.setOnClickListener {
@@ -1463,6 +1558,10 @@ class CinemaCameraActivity : AppCompatActivity(),
                 CaptureMode.LOG_VIDEO -> {
                     soundFx.playRecordCue(recordBtn)
                     if (uiState.isRecording) stopRecordingSession("User stop") else startLogVideoSession()
+                }
+                CaptureMode.NORMAL -> {
+                    soundFx.playRecordCue(recordBtn)
+                    if (uiState.isRecording) stopRecordingSession("User stop") else startNormalVideoSession()
                 }
             }
         }
@@ -1571,13 +1670,32 @@ class CinemaCameraActivity : AppCompatActivity(),
     private fun currentCameraCapability(): CameraDeviceCapability? =
         capabilityReport?.cameras?.firstOrNull { it.cameraId == uiState.cameraId }
 
-    private fun shouldUseHighSpeedOes(mode: CaptureMode = uiState.captureMode, fps: Double = uiState.fps): Boolean {
-        if (uiState.useFakeCamera) return false
-        if (mode != CaptureMode.LOG_VIDEO) return false
-        val camCap = currentCameraCapability() ?: return false
-        if (camCap.supportsRawAtFps(fps)) return false
-        return camCap.bestHighSpeed1080pConfig() != null
+    private fun selectOesConfigFor(
+        mode: CaptureMode = uiState.captureMode,
+        fps: Double = uiState.fps,
+        camCap: CameraDeviceCapability? = currentCameraCapability()
+    ): Pair<HighSpeedVideoConfig, Boolean>? {
+        if (uiState.useFakeCamera || camCap == null) return null
+        if (mode == CaptureMode.LOG_VIDEO) {
+            if (camCap.supportsRawAtFps(fps)) return null
+            val hs = camCap.bestHighSpeed1080pConfig() ?: return null
+            return hs to true
+        }
+        if (mode == CaptureMode.NORMAL) {
+            val needOes = !camCap.supportsRawAtFps(fps) || !camCap.supportsRawSensor
+            if (!needOes) return null
+            val roundFps = kotlin.math.round(fps).toInt().coerceIn(24, 60)
+            if (uiState.normalVideoResolution == NormalVideoResolution.UHD_4K) {
+                return HighSpeedVideoConfig(3840, 2160, minOf(30, roundFps), roundFps) to false
+            }
+            val hs = if (roundFps > 30) camCap.bestHighSpeed1080pConfig() else null
+            return if (hs != null) hs to true else (HighSpeedVideoConfig(1920, 1080, minOf(30, roundFps), roundFps) to false)
+        }
+        return null
     }
+
+    private fun shouldUseHighSpeedOes(mode: CaptureMode = uiState.captureMode, fps: Double = uiState.fps): Boolean =
+        selectOesConfigFor(mode, fps) != null
 
     private fun rawSensorDimensionsForCap(camCap: CameraDeviceCapability?): Triple<Int, Int, String> {
         val cropOpt = uiState.sensorCropOptions.firstOrNull { it.id == uiState.selectedSensorCropId }
@@ -1595,9 +1713,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             openFakeCamera()
         } else {
             val camCap = currentCameraCapability()
-            val hsCfg = if (shouldUseHighSpeedOes()) camCap?.bestHighSpeed1080pConfig() else null
-            if (hsCfg != null && camCap != null) {
-                openHighSpeedLogCamera(hsCfg, camCap)
+            val oesSel = selectOesConfigFor(uiState.captureMode, uiState.fps, camCap)
+            if (oesSel != null && camCap != null) {
+                openHighSpeedLogCamera(oesSel.first, camCap, useConstrainedHighSpeed = oesSel.second)
                 return
             }
             if (camCap != null) {
@@ -1683,7 +1801,11 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
-    private fun openHighSpeedLogCamera(hsCfg: HighSpeedVideoConfig, camCap: CameraDeviceCapability) {
+    private fun openHighSpeedLogCamera(
+        hsCfg: HighSpeedVideoConfig,
+        camCap: CameraDeviceCapability,
+        useConstrainedHighSpeed: Boolean = true
+    ) {
         val controller = ensureHardwareCameraController()
         cameraProbeGeneration.incrementAndGet()
         runCatching { highSpeedSession?.close() }
@@ -1695,7 +1817,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
         val enc10 = capabilityReport?.featureGate?.logVideoEncoder?.hevc10BitSupported == true
-        val hsFmt = if (enc10) "HS 10-bit" else "HS 8-bit"
+        val hsFmt = if (uiState.captureMode == CaptureMode.NORMAL) "STD 8-bit" else if (enc10) "HS 10-bit" else "HS 8-bit"
         uiState = uiState.copy(
             width = hsCfg.width,
             height = hsCfg.height,
@@ -1725,6 +1847,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                         cameraId = camCap.cameraId,
                         config = hsCfg,
                         sharedHandler = controller.cameraHandler,
+                        useConstrainedHighSpeed = useConstrainedHighSpeed,
                         onReady = {
                             postToMainIfAlive {
                                 if (probeGen != cameraProbeGeneration.get()) return@postToMainIfAlive
@@ -2220,11 +2343,14 @@ class CinemaCameraActivity : AppCompatActivity(),
                         renderState()
                         populateFormatStrip(FormatChipKind.RESOLUTION)
                     }
-                    addStripPill("$srMp MP+", uiState.photoResolutionMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
-                        uiState = uiState.copy(photoResolutionMode = PhotoResolutionMode.SUPER_RES_48MP_PLUS)
-                        persistMonitoringPrefs()
-                        renderState()
-                        populateFormatStrip(FormatChipKind.RESOLUTION)
+                    // 48 MP+ hidden from UI for now (keep implementation intact)
+                    if (false) {
+                        addStripPill("$srMp MP+", uiState.photoResolutionMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
+                            uiState = uiState.copy(photoResolutionMode = PhotoResolutionMode.SUPER_RES_48MP_PLUS)
+                            persistMonitoringPrefs()
+                            renderState()
+                            populateFormatStrip(FormatChipKind.RESOLUTION)
+                        }
                     }
 
                     if (uiState.photoResolutionMode == PhotoResolutionMode.SINGLE_12MP) {
@@ -2368,6 +2494,34 @@ class CinemaCameraActivity : AppCompatActivity(),
                         uiState.previewCurve.label
                     }
                     formatStripCaptionText.text = "$aspectStr · $profileModeStr · ${uiState.logVideoCodec.label} ${uiState.logVideoBitDepth}-bit"
+                    return
+                }
+
+                if (uiState.captureMode == CaptureMode.NORMAL) {
+                    NormalVideoResolution.entries.forEach { resOpt ->
+                        val sel = uiState.normalVideoResolution == resOpt
+                        addStripPill(resOpt.label, sel) {
+                            val wasOes = highSpeedSession != null
+                            uiState = uiState.copy(normalVideoResolution = resOpt)
+                            revalidateFpsForCurrentConfig()
+                            persistMonitoringPrefs()
+                            val needOes = shouldUseHighSpeedOes(uiState.captureMode, uiState.fps)
+                            if (wasOes != needOes || needOes) {
+                                captureAndHoldBlurredPreview()
+                                renderState()
+                                setupTextureAndOpenCamera()
+                            } else {
+                                renderState()
+                            }
+                            populateFormatStrip(FormatChipKind.RESOLUTION)
+                        }
+                    }
+                    val filterLabel = when {
+                        uiState.normalFilterEnabled -> PhotoFilterCatalog.findById(uiState.selectedNormalFilterId).shortName
+                        uiState.lutEnabled && uiState.lutName != "OFF" -> uiState.lutName
+                        else -> "Standard"
+                    }
+                    formatStripCaptionText.text = "${uiState.normalVideoResolution.label} · H.264 8-bit · $filterLabel"
                     return
                 }
 
@@ -2763,10 +2917,10 @@ class CinemaCameraActivity : AppCompatActivity(),
     private fun warmLookThumbnailsAsync(
         forceRefreshImages: Boolean = false,
         forceRebuildStrip: Boolean = false,
-        includePhotoFilters: Boolean = (uiState.captureMode == CaptureMode.RAW_PHOTO)
+        includePhotoFilters: Boolean = (uiState.captureMode == CaptureMode.RAW_PHOTO || uiState.captureMode == CaptureMode.NORMAL)
     ) {
         val photo = activeRefPhoto
-        val curve = uiState.previewCurve
+        val curve = if (uiState.captureMode == CaptureMode.NORMAL) PreviewCurve.REC709 else uiState.previewCurve
         val luts = importedLutCards
         LookThumbnailGenerator.preRenderAllForPhotoAsync(
             context = this,
@@ -2802,15 +2956,15 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun ensureLookOrFilterStripBuilt() {
-        val wantPhotoFilter = uiState.captureMode == CaptureMode.RAW_PHOTO
-        val wantLutCount = if (wantPhotoFilter) 0 else importedLutCards.size
-        if (builtStripIsPhotoFilter == wantPhotoFilter &&
+        val mode = uiState.captureMode
+        val wantLutCount = if (mode == CaptureMode.RAW_PHOTO) 0 else importedLutCards.size
+        if (builtStripMode == mode &&
             builtStripLutCount == wantLutCount &&
             lookCardsRow.childCount > 0
         ) {
             return
         }
-        builtStripIsPhotoFilter = wantPhotoFilter
+        builtStripMode = mode
         builtStripLutCount = wantLutCount
         lookCardsRow.removeAllViews()
         val density = resources.displayMetrics.density
@@ -2916,11 +3070,46 @@ class CinemaCameraActivity : AppCompatActivity(),
             thumbMap[cardKey] = iv to frame
         }
 
-        if (wantPhotoFilter) {
+        if (mode == CaptureMode.RAW_PHOTO) {
             for (spec in PhotoFilterCatalog.FILTERS) {
                 val cardKey = LookThumbnailGenerator.filterLookId(spec)
                 addLookCard(cardKey, spec.shortName, spec.accentHex) {
                     selectPhotoFilter(spec)
+                }
+            }
+            lookCardThumbViews = thumbMap
+            return
+        }
+
+        if (mode == CaptureMode.NORMAL) {
+            // NORMAL mode: ONLY Standard (Rec.709 / None), built-in 35mm Film Filters, and user .cube LUTs (NO Log curves!)
+            addLookCard(LookThumbnailGenerator.curveLookId(PreviewCurve.REC709), "Standard", null) {
+                uiState = uiState.copy(normalFilterEnabled = false, selectedNormalFilterId = "standard", lutEnabled = false)
+                persistMonitoringPrefs()
+                refreshLutUiFast()
+            }
+            for (spec in PhotoFilterCatalog.FILTERS) {
+                val cardKey = LookThumbnailGenerator.filterLookId(spec)
+                addLookCard(cardKey, spec.shortName, spec.accentHex) {
+                    uiState = uiState.copy(
+                        normalFilterEnabled = true,
+                        selectedNormalFilterId = spec.id,
+                        lutEnabled = false
+                    )
+                    persistMonitoringPrefs()
+                    ensureActivePhotoFilterLutLoaded(spec)
+                    refreshLutUiFast()
+                }
+            }
+            for (entry in importedLutCards) {
+                addLookCard(entry.id, entry.title, null) {
+                    activeImportedLutId = entry.id
+                    customLut = entry.lut
+                    uploadedRendererLutTag = "custom:${entry.title}:${entry.id}"
+                    glRenderer?.setCubeLut(entry.lut)
+                    uiState = uiState.copy(normalFilterEnabled = false, lutEnabled = true, lutName = entry.title)
+                    persistMonitoringPrefs()
+                    refreshLutUiFast()
                 }
             }
             lookCardThumbViews = thumbMap
@@ -2995,7 +3184,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         if (cached != null) {
             activePhotoFilterLut = cached
             activePhotoFilterLutId = spec.id
-            if (uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.photoFilterEnabled) {
+            val wantFilterActive = (uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.photoFilterEnabled) ||
+                (uiState.captureMode == CaptureMode.NORMAL && uiState.normalFilterEnabled)
+            if (wantFilterActive) {
                 uploadedRendererLutTag = "filter:${spec.id}"
                 glRenderer?.setCubeLut(cached)
                 pushGlMonitoringState()
@@ -3008,9 +3199,11 @@ class CinemaCameraActivity : AppCompatActivity(),
             postToMainIfAlive {
                 activePhotoFilterLut = loaded
                 activePhotoFilterLutId = spec.id
-                if (uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.photoFilterEnabled &&
+                val matchPhoto = uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.photoFilterEnabled &&
                     uiState.selectedPhotoFilterId == spec.id
-                ) {
+                val matchNormal = uiState.captureMode == CaptureMode.NORMAL && uiState.normalFilterEnabled &&
+                    uiState.selectedNormalFilterId == spec.id
+                if (matchPhoto || matchNormal) {
                     uploadedRendererLutTag = "filter:${spec.id}"
                     glRenderer?.setCubeLut(loaded)
                     pushGlMonitoringState()
@@ -3051,6 +3244,56 @@ class CinemaCameraActivity : AppCompatActivity(),
             for ((key, pair) in lookCardThumbViews) {
                 val frame = pair.second
                 val selected = on && key == LookThumbnailGenerator.filterLookId(PhotoFilterCatalog.findById(uiState.selectedPhotoFilterId))
+                frame.setBackgroundResource(if (selected) R.drawable.bg_erebus_card_amber else R.drawable.bg_erebus_card)
+                frame.foreground = if (selected) ContextCompat.getDrawable(this, R.drawable.bg_look_card_selected_border) else null
+                val parentCol = frame.parent as? LinearLayout
+                val lbl = parentCol?.getChildAt(1) as? TextView
+                lbl?.setTextColor(
+                    ContextCompat.getColor(
+                        this,
+                        if (selected) R.color.erebus_amber else R.color.erebus_text_secondary
+                    )
+                )
+            }
+            return
+        }
+
+        if (uiState.captureMode == CaptureMode.NORMAL) {
+            lookStripCaptionText.text = "Filter"
+            lookLoadCubeBtn.visibility = View.VISIBLE
+            val spec = PhotoFilterCatalog.findById(uiState.selectedNormalFilterId)
+            val titleTxt = when {
+                uiState.normalFilterEnabled -> spec.displayName
+                uiState.lutEnabled && uiState.lutName != "OFF" -> uiState.lutName
+                else -> "Standard (Rec.709)"
+            }
+            val shortTitle = when {
+                uiState.normalFilterEnabled -> spec.shortName
+                uiState.lutEnabled && uiState.lutName != "OFF" -> uiState.lutName
+                else -> "Standard"
+            }
+            TextFitHelper.fitWhenLaidOut(lookSelectedNameText, titleTxt, 17f, 11f, maxLines = 2, shortLabel = shortTitle)
+            val anyFilterOn = uiState.normalFilterEnabled || uiState.lutEnabled
+            val pillTxt = if (anyFilterOn) "Filter: ON" else "Filter: OFF"
+            TextFitHelper.fitWhenLaidOut(lookMonitorRec709Btn, pillTxt, 11.5f, 11f, maxLines = 1, shortLabel = if (anyFilterOn) "ON" else "OFF")
+            lookMonitorRec709Btn.setBackgroundResource(
+                if (anyFilterOn) R.drawable.bg_erebus_pill_solid_amber else R.drawable.bg_erebus_pill
+            )
+            lookMonitorRec709Btn.setTextColor(
+                if (anyFilterOn) Color.BLACK else ContextCompat.getColor(this, R.color.erebus_text_primary)
+            )
+            val stdKey = LookThumbnailGenerator.curveLookId(PreviewCurve.REC709)
+            val activeFilterKey = if (uiState.normalFilterEnabled) {
+                LookThumbnailGenerator.filterLookId(PhotoFilterCatalog.findById(uiState.selectedNormalFilterId))
+            } else null
+            for ((key, pair) in lookCardThumbViews) {
+                val frame = pair.second
+                val selected = when {
+                    uiState.lutEnabled ->
+                        key == activeImportedLutId || importedLutCards.any { it.id == key && it.title == uiState.lutName }
+                    uiState.normalFilterEnabled -> key == activeFilterKey
+                    else -> key == stdKey
+                }
                 frame.setBackgroundResource(if (selected) R.drawable.bg_erebus_card_amber else R.drawable.bg_erebus_card)
                 frame.foreground = if (selected) ContextCompat.getDrawable(this, R.drawable.bg_look_card_selected_border) else null
                 val parentCol = frame.parent as? LinearLayout
@@ -3365,6 +3608,8 @@ class CinemaCameraActivity : AppCompatActivity(),
         val camCap = currentCameraCapability()
         val needsHighSpeedLog = !uiState.useFakeCamera &&
             camCap != null &&
+            uiState.captureMode != CaptureMode.NORMAL &&
+            uiState.captureMode != CaptureMode.LOG_VIDEO &&
             !camCap.supportsRawAtFps(newFps) &&
             camCap.bestHighSpeed1080pConfig() != null
         val wasHighSpeed = highSpeedSession != null
@@ -3487,15 +3732,20 @@ class CinemaCameraActivity : AppCompatActivity(),
             highSpeedSession?.close()
             highSpeedSession = null
         }
-        if (mode != CaptureMode.LOG_VIDEO && !uiState.useFakeCamera && camCap != null && !camCap.supportsRawAtFps(uiState.fps)) {
+        if (mode != CaptureMode.LOG_VIDEO && mode != CaptureMode.NORMAL && !uiState.useFakeCamera && camCap != null && !camCap.supportsRawAtFps(uiState.fps)) {
             val maxRawFps = camCap.rawFormatsAndSizes.maxOfOrNull { it.maxFps }?.takeIf { it > 0.0 } ?: 30.0
             val safeFps = ExposureMath.STANDARD_CINEMA_FPS.lastOrNull { it <= maxRawFps + 0.5 } ?: 30.0
             uiState = applyFps(safeFps)
-            showBanner("${mode.name.replace('_', ' ')} at ${safeFps.toInt()}p (60p uses High-Speed LOG)")
+            showBanner("${mode.name.replace('_', ' ')} at ${safeFps.toInt()}p (60p uses LOG / NORMAL)")
         }
         if (mode == CaptureMode.RAW_PHOTO) {
             if (uiState.photoFilterEnabled) {
                 ensureActivePhotoFilterLutLoaded()
+            }
+            warmLookThumbnailsAsync(includePhotoFilters = true)
+        } else if (mode == CaptureMode.NORMAL) {
+            if (uiState.normalFilterEnabled) {
+                ensureActivePhotoFilterLutLoaded(PhotoFilterCatalog.findById(uiState.selectedNormalFilterId))
             }
             warmLookThumbnailsAsync(includePhotoFilters = true)
         }
@@ -3825,7 +4075,8 @@ class CinemaCameraActivity : AppCompatActivity(),
         for ((wrap, btn) in listOf(
             modeRawPhotoWrap to modeRawPhotoBtn,
             modeRawVideoWrap to modeRawVideoBtn,
-            modeLogVideoWrap to modeLogVideoBtn
+            modeLogVideoWrap to modeLogVideoBtn,
+            modeNormalWrap to modeNormalBtn
         )) {
             wrap.layoutParams = (wrap.layoutParams as? LinearLayout.LayoutParams)?.apply {
                 width = LinearLayout.LayoutParams.WRAP_CONTENT
@@ -3928,6 +4179,31 @@ class CinemaCameraActivity : AppCompatActivity(),
                 effLutEnabled = false
                 effCustomRecToTgt = null
             }
+        } else if (uiState.captureMode == CaptureMode.NORMAL) {
+            if (uiState.normalFilterEnabled) {
+                val spec = PhotoFilterCatalog.findById(uiState.selectedNormalFilterId)
+                val wantTag = "filter:${spec.id}"
+                if (activePhotoFilterLut == null || activePhotoFilterLutId != spec.id) {
+                    ensureActivePhotoFilterLutLoaded(spec)
+                } else if (uploadedRendererLutTag != wantTag) {
+                    uploadedRendererLutTag = wantTag
+                    glRenderer?.setCubeLut(activePhotoFilterLut)
+                }
+                effCurve = spec.inputCurve
+                effMonitorRec709 = spec.outputIsWorkingSpace
+                effLutEnabled = (activePhotoFilterLut != null && activePhotoFilterLutId == spec.id)
+                effCustomRecToTgt = PhotoFilterCatalog.rec709ToTargetMatrix(spec)
+            } else {
+                val wantLutTag = "custom:${customLut?.title ?: ""}:${activeImportedLutId ?: ""}"
+                if (uploadedRendererLutTag != wantLutTag && customLut != null) {
+                    uploadedRendererLutTag = wantLutTag
+                    glRenderer?.setCubeLut(customLut)
+                }
+                effCurve = PreviewCurve.REC709
+                effMonitorRec709 = false
+                effLutEnabled = uiState.lutEnabled && customLut != null
+                effCustomRecToTgt = null
+            }
         } else {
             val wantLutTag = "custom:${customLut?.title ?: ""}:${activeImportedLutId ?: ""}"
             if (uploadedRendererLutTag != wantLutTag && customLut != null) {
@@ -3964,7 +4240,9 @@ class CinemaCameraActivity : AppCompatActivity(),
                 oesManualWbDelta = oesDelta,
                 customRec709ToTarget = effCustomRecToTgt,
                 colorChroma = uiState.colorChroma,
-                colorShadow = uiState.colorShadow
+                colorShadow = uiState.colorShadow,
+                zoomRatio = uiState.zoomRatio,
+                bakeLutInEncoder = (uiState.activeRecordingMode == CaptureMode.NORMAL || uiState.captureMode == CaptureMode.NORMAL)
             )
         )
         cinemaOverlayView.updateOverlayState(
@@ -4705,9 +4983,219 @@ class CinemaCameraActivity : AppCompatActivity(),
             recStartTimecodeFrames = startTcFrames,
             writtenFps = 0f,
             droppedFrames = 0,
+            recordingBytesWritten = 0L,
             activeTile = null
         )
         ErebusLogger.i(TAG, "REC START RAW $clipName (${uiState.width}x${uiState.height} @ ${uiState.fps}p)")
+        renderState()
+    }
+
+    private fun startNormalVideoSession() {
+        if (nativeCamera == null && highSpeedSession == null) {
+            showBanner("Camera source not ready")
+            return
+        }
+        if (uiState.useFakeCamera && !BuildConfig.DEBUG) {
+            val msg = "NO RAW CAMERA – SIMULATED: Recording disabled outside debug builds"
+            ErebusLogger.w(TAG, msg)
+            showBanner(msg)
+            return
+        }
+
+        val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
+        if (!encCap.h264Supported) {
+            showBanner("H.264 encoder unavailable on this device")
+            return
+        }
+
+        val clipsDir = getExternalFilesDir("clips") ?: filesDir
+        clipsDir.mkdirs()
+        val check = PreRecordChecker.runLiveCheck(
+            context = this,
+            storageDir = clipsDir,
+            width = uiState.width,
+            height = uiState.height,
+            bitsPerPixel = 1,
+            fps = uiState.fps,
+            compressionFactor = 0.25,
+            safTreeUri = safTreeUri
+        )
+        if (check.status == CheckStatus.BLOCKED) {
+            val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
+            ErebusLogger.w(TAG, "NORMAL video blocked: $msg")
+            showBanner(msg)
+            return
+        }
+
+        val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
+        currentClipName = clipPrefix
+
+        val effectiveRot = currentEffectiveRotationDeg()
+        val (srcW, srcH, encRotForNamer) = if (uiState.burnCropIntoExport && uiState.cropPreset != CropPreset.FULL) {
+            val (cw, ch) = CropGeometry.computeDisplayedCropDimensions(uiState.width, uiState.height, effectiveRot, uiState.cropPreset)
+            Triple(cw, ch, 0)
+        } else {
+            Triple(uiState.width, uiState.height, effectiveRot)
+        }
+        val (encW, encH) = LogVideoNamer.chooseEncodeDimensions(
+            sensorWidth = srcW,
+            sensorHeight = srcH,
+            effectiveRotationDeg = encRotForNamer,
+            encoderMaxWidth = encCap.h264MaxWidth.coerceAtLeast(1920),
+            encoderMaxHeight = encCap.h264MaxHeight.coerceAtLeast(1080),
+            targetLongEdge = uiState.normalVideoResolution.targetLongEdge
+        )
+
+        var pendingPfd: ParcelFileDescriptor? = null
+        var safDoc: DocumentFile? = null
+        var safRoot: DocumentFile? = null
+        var localPendingFile: File? = null
+
+        val pendingName = "${clipPrefix}_NORMAL_PENDING.mp4"
+        val tree = safTreeUri
+        if (tree != null) {
+            safRoot = runCatching { DocumentFile.fromTreeUri(this, tree) }.getOrNull()
+            if (safRoot != null && safRoot.exists() && safRoot.canWrite()) {
+                safDoc = safRoot.createFile("video/mp4", pendingName)
+                if (safDoc != null) {
+                    pendingPfd = runCatching { contentResolver.openFileDescriptor(safDoc.uri, "rw") }.getOrNull()
+                }
+            }
+        }
+        if (pendingPfd == null) {
+            safDoc = null
+            safRoot = null
+            localPendingFile = File(clipsDir, pendingName)
+            pendingPfd = runCatching {
+                ParcelFileDescriptor.open(
+                    localPendingFile,
+                    ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE
+                )
+            }.getOrNull()
+        }
+        if (pendingPfd == null) {
+            showBanner("Failed creating NORMAL video output file")
+            return
+        }
+
+        syncOrientationToCamera()
+        syncCinemaSnapshotToNative(uiState)
+        if (uiState.autoWb) {
+            runCatching {
+                nativeCamera?.setAutoWbRecordingLock(true)
+                nativeCamera?.setAWBLock(true)
+                nativeCamera?.activateCameraSettings()
+            }
+            hardwareCameraController?.updateAutoWbRecordingLock(true, true)
+            updateHighSpeedSessionSettings(uiState, forceAwbLock = true)
+        }
+        pushGlMonitoringState()
+
+        val recorder = LogVideoRecorder()
+        val startResult = runCatching {
+            recorder.start(
+                context = this,
+                pfd = pendingPfd,
+                capability = encCap,
+                width = encW,
+                height = encH,
+                fps = uiState.fps,
+                curve = PreviewCurve.REC709,
+                recordAudio = uiState.recordAudio,
+                audioDeviceId = uiState.selectedAudioDeviceId,
+                codecId = LogVideoCodec.H264_8.id,
+                requestedBitDepth = 8,
+                requestedBitrateMbps = uiState.logVideoBitrate.mbps,
+                allowFallback = false
+            )
+        }.onFailure { err ->
+            ErebusLogger.e(TAG, "NORMAL video start failed: ${err.message}", err)
+            runCatching { recorder.stop() }
+            runCatching { pendingPfd.close() }
+            runCatching { localPendingFile?.delete() }
+            runCatching { safDoc?.delete() }
+            showBanner("NORMAL video error: ${err.message ?: "H.264 encoder unavailable"}")
+        }.getOrNull() ?: return
+
+        val (stem, videoFilename, jsonFilename) = LogVideoNamer.buildNormalFilenames(clipPrefix)
+        currentClipName = stem
+        logVideoRecorder = recorder
+        logVideoPendingFile = localPendingFile
+        logVideoSafDoc = safDoc
+        logVideoSafDir = safRoot
+        logVideoTargetFilename = videoFilename
+        logVideoJsonFilename = jsonFilename
+
+        val recEpochMs = System.currentTimeMillis()
+        val startTcFrames = if (uiState.timecodeMode == TimecodeMode.TIME_OF_DAY) {
+            ExposureMath.timeOfDayStartFrames(recEpochMs, uiState.fps)
+        } else 0L
+        val filterLabel = when {
+            uiState.normalFilterEnabled -> PhotoFilterCatalog.findById(uiState.selectedNormalFilterId).shortName
+            uiState.lutEnabled && uiState.lutName != "OFF" -> uiState.lutName
+            else -> "Standard"
+        }
+        val sidecar = LogVideoNamer.buildSidecar(
+            clipStem = stem,
+            videoFilename = videoFilename,
+            state = uiState.copy(previewCurve = PreviewCurve.REC709),
+            codecMime = startResult.codecMime,
+            codecName = startResult.codecName,
+            bitDepth = 8,
+            fallbackUsed = startResult.fallbackUsed,
+            fallbackReason = startResult.fallbackReason,
+            claimedColorStandard = startResult.claimedColorStandard,
+            claimedColorTransfer = startResult.claimedColorTransfer,
+            width = encW,
+            height = encH,
+            cropRect = activeSensorCropRect(),
+            screenOrientation = currentScreenOrientation().name
+        ).copy(logCurveLabel = filterLabel)
+        logVideoSidecarJson = sidecar.toJsonString().replace("\"mode\": \"LOG_VIDEO\"", "\"mode\": \"NORMAL\"")
+        runCatching {
+            openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
+                it.write(logVideoSidecarJson!!.toByteArray(Charsets.UTF_8))
+            }
+        }.onFailure { ErebusLogger.w(TAG, "Failed writing NORMAL sidecar JSON: ${it.message}") }
+
+        if (uiState.recordGyroGcsv) {
+            val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
+            runCatching {
+                openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
+                    gyroRecorder = GyroRecorder(this).also {
+                        it.start(gcsvOut, realtimeOk, uiState.useFakeCamera)
+                    }
+                }
+            }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for NORMAL: ${it.message}") }
+        }
+
+        glRenderer?.attachEncoderSink(
+            EncoderSurfaceSink(
+                surface = startResult.inputSurface,
+                width = encW,
+                height = encH,
+                rotationDeg = effectiveRot,
+                startMonoNs = startResult.startMonoNs,
+                targetFps = ExposureMath.exactFpsValue(uiState.fps),
+                bitDepth = 8,
+                onFrameEncoded = { recorder.noteFrameSubmitted() }
+            ),
+            glSurfaceView
+        )
+
+        recordStartWallMs = recEpochMs
+        uiState = uiState.copy(
+            isRecording = true,
+            activeRecordingMode = CaptureMode.NORMAL,
+            logFallbackWarning = null,
+            recordedFrames = 0L,
+            recStartTimecodeFrames = startTcFrames,
+            writtenFps = 0f,
+            droppedFrames = 0,
+            recordingBytesWritten = 0L,
+            activeTile = null
+        )
+        ErebusLogger.i(TAG, "REC START NORMAL $videoFilename (${encW}x${encH} @ ${uiState.fps}p filter=$filterLabel)")
         renderState()
     }
 
@@ -4954,6 +5442,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             recStartTimecodeFrames = startTcFrames,
             writtenFps = 0f,
             droppedFrames = 0,
+            recordingBytesWritten = 0L,
             activeTile = null
         )
         ErebusLogger.i(TAG, "REC START LOG $videoFilename (${encW}x$encH @ ${uiState.fps}p fallback=${startResult.fallbackUsed})")
@@ -5574,7 +6063,7 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun stopRecordingSession(reason: String) {
         if (!uiState.isRecording) return
-        val wasLog = uiState.activeRecordingMode == CaptureMode.LOG_VIDEO
+        val wasLog = uiState.activeRecordingMode == CaptureMode.LOG_VIDEO || uiState.activeRecordingMode == CaptureMode.NORMAL
         val imuSamples = runCatching { gyroRecorder?.stop() }.getOrNull() ?: 0L
         gyroRecorder = null
 
@@ -5625,6 +6114,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             )
             uiState = uiState.copy(isRecording = false, activeRecordingMode = null)
         }
+        rawRecordingLocalFile = null
+        rawRecordingSafDoc = null
         activeContainerFd = -1
         activeAudioFd = -1
         runCatching {
@@ -5641,6 +6132,8 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun openOutputFds(fallbackDir: File, clipName: String): Pair<Int, Int> {
+        rawRecordingLocalFile = null
+        rawRecordingSafDoc = null
         val tree = safTreeUri
         if (tree != null) {
             val rootDoc = runCatching { DocumentFile.fromTreeUri(this, tree) }.getOrNull()
@@ -5651,6 +6144,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     val vPfd = contentResolver.openFileDescriptor(vidDoc.uri, "rw")
                     val aPfd = audDoc?.let { contentResolver.openFileDescriptor(it.uri, "rw") }
                     if (vPfd != null) {
+                        rawRecordingSafDoc = vidDoc
                         val vFd = vPfd.detachFd()
                         val aFd = aPfd?.detachFd() ?: -1
                         return vFd to aFd
@@ -5662,6 +6156,7 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         val vFile = File(fallbackDir, "$clipName.container")
         val aFile = File(fallbackDir, "$clipName.wav")
+        rawRecordingLocalFile = vFile
         val vPfd = ParcelFileDescriptor.open(
             vFile,
             ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE
@@ -5689,20 +6184,22 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun pollRecordingStats() {
-        if (uiState.activeRecordingMode == CaptureMode.LOG_VIDEO) {
+        if (uiState.activeRecordingMode == CaptureMode.LOG_VIDEO || uiState.activeRecordingMode == CaptureMode.NORMAL) {
             val encFrames = logVideoRecorder?.encodedFrameCount() ?: uiState.recordedFrames
             val droppedLog = logVideoRecorder?.droppedFrameCount() ?: 0
             val elapsedSec = ((System.currentTimeMillis() - recordStartWallMs) / 1000.0).coerceAtLeast(0.25)
             val measuredFps = (encFrames / elapsedSec).toFloat()
+            val bytes = (logVideoPendingFile?.length() ?: logVideoSafDoc?.length() ?: 0L).coerceAtLeast(0L)
             uiState = uiState.copy(
                 recordedFrames = encFrames,
                 writtenFps = measuredFps,
                 droppedFrames = droppedLog,
-                bufferFillRatio = 0f
+                bufferFillRatio = 0f,
+                recordingBytesWritten = bytes
             )
             renderState()
             if (logVideoRecorder?.hasWriteError() == true && uiState.isRecording) {
-                ErebusLogger.e(TAG, "LOG VIDEO muxer write error — stopping recording safely")
+                ErebusLogger.e(TAG, "MP4 muxer write error — stopping recording safely")
                 stopRecordingSession(reason = "Storage full or write error — clip saved safely")
                 return
             }
@@ -5714,11 +6211,13 @@ class CinemaCameraActivity : AppCompatActivity(),
             } else {
                 (elapsedSec * ExposureMath.exactFpsValue(uiState.fps)).toLong()
             }
+            val rawBytes = (rawRecordingLocalFile?.length() ?: rawRecordingSafDoc?.length() ?: 0L).coerceAtLeast(0L)
             uiState = uiState.copy(
                 recordedFrames = approxFrames,
                 writtenFps = stats.fps,
                 droppedFrames = stats.droppedFrames,
-                bufferFillRatio = stats.memoryUse
+                bufferFillRatio = stats.memoryUse,
+                recordingBytesWritten = rawBytes
             )
             renderState()
             if (stats.writeError && uiState.isRecording) {
@@ -6189,14 +6688,27 @@ class CinemaCameraActivity : AppCompatActivity(),
         val hudVis = if (clean) View.GONE else View.VISIBLE
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+        val recClean = !clean && uiState.isRecording
         topBar.visibility = hudVis
-        valueTilesBar.visibility = hudVis
-        modeSelectorRow.visibility = hudVis
+        valueTilesBar.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
+        modeSelectorRow.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
         actionStrip.visibility = hudVis
+        menuBtn.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
+        storageStatusGroup.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
+        lastClipBtn.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.INVISIBLE
+        lensPillsContainer.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
         if (isLand) {
             landscapeLeftRail.visibility = hudVis
         }
         cleanFeedExitHint.visibility = if (clean) View.VISIBLE else View.GONE
+
+        recordingZoomContainer.visibility = if (!clean && (uiState.isRecording || uiState.zoomRatio > 1.01f)) View.VISIBLE else View.GONE
+        recordingZoomValueText.text = String.format(Locale.US, "%.1fx", uiState.zoomRatio)
+        val wantProgress = ((uiState.zoomRatio - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
+        if (recordingZoomSeekBar.progress != wantProgress) {
+            recordingZoomSeekBar.progress = wantProgress
+        }
+        recordingZoomResetBtn.visibility = if (uiState.zoomRatio > 1.02f) View.VISIBLE else View.GONE
 
         firstStartLoadingGroup.visibility = if (uiState.cameraStarting && uiState.cameraFailedMessage == null && blurredHoldImageView.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         cameraFailedOverlay.visibility = if (!uiState.cameraFailedMessage.isNullOrBlank()) {
@@ -6231,7 +6743,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState.cropPreset == CropPreset.FULL -> "Full"
             else -> uiState.cropPreset.label
         }
-        frameTagPill.visibility = if (!clean && uiState.activeFormatChip == null) View.VISIBLE else View.GONE
+        frameTagPill.visibility = if (!clean && !uiState.isRecording && uiState.activeFormatChip == null) View.VISIBLE else View.GONE
 
         // Storage Remaining / Shots Left & Color Thresholds (< 5m orange, <= 1m red)
         mediaRemainingText.text = uiState.formatStorageRemainingLabel()
@@ -6277,14 +6789,29 @@ class CinemaCameraActivity : AppCompatActivity(),
             warningCardContainer.visibility = View.GONE
         }
 
-        // Timecode (20sp Red when recording)
+        // Timecode (20sp Red when recording) + live FPS · Drop · Size meter
         timecodeText.text = ExposureMath.formatTimecode(
             uiState.recordedFrames,
             uiState.fps,
             uiState.recStartTimecodeFrames
         )
-        recordRateText.visibility = if (uiState.droppedFrames > 0) View.VISIBLE else View.GONE
-        recordRateText.text = "DROP ${uiState.droppedFrames}"
+        recordRateText.visibility = if (uiState.isRecording) View.VISIBLE else View.GONE
+        if (uiState.isRecording) {
+            val fpsShown = if (uiState.writtenFps > 0.1f) uiState.writtenFps else uiState.fps.toFloat()
+            recordRateText.text = String.format(
+                Locale.US,
+                "%.1f fps · Drop %d · %s",
+                fpsShown,
+                uiState.droppedFrames,
+                uiState.formatRecordingBytesLabel()
+            )
+            recordRateText.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (uiState.droppedFrames > 0) R.color.erebus_red else R.color.erebus_text_primary
+                )
+            )
+        }
 
         recBorderOverlay.visibility = View.GONE
 
@@ -6323,10 +6850,12 @@ class CinemaCameraActivity : AppCompatActivity(),
         updateModeItem(modeRawPhotoBtn, modeRawPhotoDot, CaptureMode.RAW_PHOTO)
         updateModeItem(modeRawVideoBtn, modeRawVideoDot, CaptureMode.RAW_VIDEO)
         updateModeItem(modeLogVideoBtn, modeLogVideoDot, CaptureMode.LOG_VIDEO)
+        updateModeItem(modeNormalBtn, modeNormalDot, CaptureMode.NORMAL)
 
         // Disable & dim Camera Flip in RAW modes when front has no RAW
         val hasFrontRaw = capabilityReport?.cameras?.any { it.lensFacing == "FRONT" && it.supportsRawSensor } ?: false
         val flipDimmed = (uiState.captureMode == CaptureMode.RAW_PHOTO || uiState.captureMode == CaptureMode.RAW_VIDEO) && !hasFrontRaw && !uiState.useFakeCamera
+        flipCameraBtn.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.INVISIBLE
         flipCameraBtn.alpha = if (flipDimmed) 0.35f else 1.0f
 
         // Bottom Value Tiles (EI | Shutter | WB | Focus | [Look in LOG] | Monitor)
