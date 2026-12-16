@@ -1432,20 +1432,28 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_CapturePhotoD
         jfloat* dMaxPtr = (domainMaxArr && env->GetArrayLength(domainMaxArr) >= 3)
                 ? env->GetFloatArrayElements(domainMaxArr, nullptr) : nullptr;
 
-        cv::Mat linearRgb16 = motioncam::ImageProcessor::renderFilteredLinearRgb16FromBayer16(
+        motioncam::util::DngLutProfileConfig lutCfg;
+        lutCfg.profileName = "Erebus Film LUT";
+        lutCfg.curveMode = curveMode;
+        lutCfg.monitorAsRec709 = (monitorAsRec709 == JNI_TRUE);
+        lutCfg.rec709ToTarget3x3 = r2tPtr;
+        lutCfg.targetToRec7093x3 = t2rPtr;
+        lutCfg.lutSize = (lutPtr && lutSize >= 2) ? lutSize : 0;
+        lutCfg.lutRgbData = lutPtr;
+        lutCfg.domainMin3 = dMinPtr;
+        lutCfg.domainMax3 = dMaxPtr;
+        lutCfg.colorChroma = gColorChroma.load();
+        lutCfg.colorShadow = gColorShadow.load();
+
+        motioncam::util::WriteDngWithLut(
                 bayerMat,
                 desc->metadata,
                 frame->metadata,
-                curveMode,
-                monitorAsRec709 == JNI_TRUE,
-                r2tPtr,
-                t2rPtr,
-                lutSize,
-                lutPtr,
-                dMinPtr,
-                dMaxPtr,
-                gColorChroma.load(),
-                gColorShadow.load());
+                orient,
+                enableCompression == JNI_TRUE,
+                true,
+                lutCfg,
+                dngFd);
 
         if (r2tPtr) env->ReleaseFloatArrayElements(rec709ToTargetArr, r2tPtr, JNI_ABORT);
         if (t2rPtr) env->ReleaseFloatArrayElements(targetToRec709Arr, t2rPtr, JNI_ABORT);
@@ -1453,18 +1461,6 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_CapturePhotoD
         if (dMinPtr) env->ReleaseFloatArrayElements(domainMinArr, dMinPtr, JNI_ABORT);
         if (dMaxPtr) env->ReleaseFloatArrayElements(domainMaxArr, dMaxPtr, JNI_ABORT);
 
-        if (linearRgb16.empty()) {
-            ::close(dngFd);
-            return JNI_FALSE;
-        }
-
-        motioncam::util::WriteFilteredLinearDngOwned(
-                linearRgb16,
-                desc->metadata,
-                frame->metadata,
-                orient,
-                enableCompression == JNI_TRUE,
-                dngFd);
         return JNI_TRUE;
     } catch (const std::exception& e) {
         gLastError = e.what();
@@ -2039,33 +2035,28 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
                     enableCompression == JNI_TRUE,
                     dngFd);
         } else if (cfg.applyLut && lutPtr && lutSize >= 2) {
-            cv::Mat filteredLinear = motioncam::ImageProcessor::renderFilteredLinearRgb16FromBayer16(
+            motioncam::util::DngLutProfileConfig lutCfg;
+            lutCfg.profileName = "Erebus Film LUT";
+            lutCfg.curveMode = cfg.curveMode;
+            lutCfg.monitorAsRec709 = cfg.monitorAsRec709;
+            lutCfg.rec709ToTarget3x3 = cfg.rec709ToTarget3x3;
+            lutCfg.targetToRec7093x3 = cfg.targetToRec7093x3;
+            lutCfg.lutSize = cfg.lutSize;
+            lutCfg.lutRgbData = cfg.lutRgbData;
+            lutCfg.domainMin3 = cfg.domainMin3;
+            lutCfg.domainMax3 = cfg.domainMax3;
+            lutCfg.colorChroma = gColorChroma.load();
+            lutCfg.colorShadow = gColorShadow.load();
+            motioncam::util::WriteDngWithLut(
                     merged.outBayerU16,
-                    snap->cameraMetadata,
-                    merged.refMetadata,
-                    cfg.curveMode,
-                    cfg.monitorAsRec709,
-                    cfg.rec709ToTarget3x3,
-                    cfg.targetToRec7093x3,
-                    cfg.lutSize,
-                    cfg.lutRgbData,
-                    cfg.domainMin3,
-                    cfg.domainMax3,
-                    gColorChroma.load(),
-                    gColorShadow.load());
-            merged.outBayerU16.release();
-            if (filteredLinear.empty()) {
-                releaseJniArrays();
-                ::close(dngFd);
-                return JNI_FALSE;
-            }
-            motioncam::util::WriteFilteredLinearDngOwned(
-                    filteredLinear,
                     snap->cameraMetadata,
                     merged.refMetadata,
                     orient,
                     enableCompression == JNI_TRUE,
+                    true,
+                    lutCfg,
                     dngFd);
+            merged.outBayerU16.release();
         } else {
             motioncam::util::WriteDng(
                     merged.outBayerU16,

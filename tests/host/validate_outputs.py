@@ -200,6 +200,30 @@ def validate_gcsv(gcsv_path):
     print(f"[PASS] .gcsv verified: {count} samples, duration={(prev_t * 1e-9):.4f}s")
 
 
+def validate_hdr_and_lut_bayer_dngs(out_dir, dng_validate_bin):
+    hdr_path = os.path.join(out_dir, "hdr_bracket_2x.dng")
+    if os.path.exists(hdr_path):
+        out = run([dng_validate_bin, "-16", hdr_path])
+        assert "*** Error" not in out and "*** Warning" not in out, f"dng_validate failed on {hdr_path}: {out}"
+        meta = json.loads(run(["exiftool", "-j", "-n", hdr_path]))[0]
+        assert int(meta["PhotometricInterpretation"]) == 34892, f"Expected LinearRaw 34892 on {hdr_path}"
+
+    lut_path = os.path.join(out_dir, "lut_bayer_raw.dng")
+    assert os.path.exists(lut_path), f"Missing {lut_path}"
+    out = run([dng_validate_bin, "-16", lut_path])
+    assert "*** Error" not in out and "*** Warning" not in out, f"dng_validate failed on {lut_path}: {out}"
+
+    meta = json.loads(run(["exiftool", "-j", "-n", lut_path]))[0]
+    # 32803 = Color Filter Array (true Bayer RAW!)
+    assert int(meta["PhotometricInterpretation"]) == 32803, f"Expected true Bayer CFA (32803), got {meta.get('PhotometricInterpretation')}"
+    assert meta.get("ProfileLookTableDims") == "30 12 8", f"Missing ProfileLookTableDims: {meta.get('ProfileLookTableDims')}"
+    assert meta.get("ProfileToneCurve"), "Missing ProfileToneCurve"
+    assert meta.get("PreviewImage"), "Missing embedded LUT PreviewImage"
+    with rawpy.imread(lut_path) as raw:
+        assert raw.raw_image.shape == (480, 640), f"Unexpected Bayer raw shape: {raw.raw_image.shape}"
+    print("[PASS] HDR 2x Linear DNG & LUT-tagged true Bayer RAW DNG (CFA + LookTable + ToneCurve + JPEG Preview) passed dng_validate, exiftool, rawpy.")
+
+
 def main():
     if len(sys.argv) < 4:
         print("Usage: validate_outputs.py <host_bin> <out_dir> <dng_validate_bin>")
@@ -220,6 +244,7 @@ def main():
     print(out)
     validate_dngs(out_dir, dng_validate_bin)
     validate_tod_and_manual_wb_dngs(out_dir, dng_validate_bin)
+    validate_hdr_and_lut_bayer_dngs(out_dir, dng_validate_bin)
     validate_wav(os.path.join(out_dir, "fake_clip.wav"))
     validate_gcsv(os.path.join(out_dir, "fake_clip.gcsv"))
     print("ALL_COMPUTER_VALIDATION_PASSED")

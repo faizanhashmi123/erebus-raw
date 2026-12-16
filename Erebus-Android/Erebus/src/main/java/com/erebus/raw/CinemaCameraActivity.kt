@@ -668,6 +668,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         setupOrientationListener()
         ensureLookOrFilterStripBuilt()
         initLookCatalogAndWarmThumbnailsAsync()
+        PhotoFilterCatalog.preloadAllAsync(assets)
         if (uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.photoFilterEnabled) {
             ensureActivePhotoFilterLutLoaded()
         }
@@ -2044,7 +2045,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             height = activeCropOpt?.height ?: bestRaw?.height ?: uiState.height,
             bitsPerPixel = when (bestRaw?.formatName) {
                 "RAW12" -> 12
-                "RAW16" -> 16
+                "RAW_SENSOR", "RAW16" -> 16
                 else -> 10
             },
             sensorCropOptions = cropOptions,
@@ -2249,6 +2250,14 @@ class CinemaCameraActivity : AppCompatActivity(),
                             uiState = uiState.copy(photoHdrBracketEnabled = !uiState.photoHdrBracketEnabled)
                             persistMonitoringPrefs()
                             renderState()
+                            populateFormatStrip(FormatChipKind.RESOLUTION)
+                        }
+                        addPillTo(
+                            formatStripSizeRow,
+                            if (uiState.photoTimerSec > 0) "Timer ${uiState.photoTimerSec}s" else "Timer Off",
+                            uiState.photoTimerSec > 0
+                        ) {
+                            togglePhotoTimer()
                             populateFormatStrip(FormatChipKind.RESOLUTION)
                         }
                         PhotoMergeFrames.entries.forEach { fm ->
@@ -2881,11 +2890,13 @@ class CinemaCameraActivity : AppCompatActivity(),
         for (curve in PreviewCurve.entries) {
             val cardKey = LookThumbnailGenerator.curveLookId(curve)
             addLookCard(cardKey, curve.label, null) {
+                if (uiState.previewCurve == curve && !uiState.lutEnabled) return@addLookCard
                 uiState = uiState.copy(previewCurve = curve, lutEnabled = false)
                 persistMonitoringPrefs()
-                renderState()
-                renderLookStrip()
-                warmLookThumbnailsAsync(forceRefreshImages = lookBitmapsCurve != curve)
+                refreshLutUiFast()
+                if (lookBitmapsCurve != curve && importedLutCards.isNotEmpty()) {
+                    warmLookThumbnailsAsync(forceRefreshImages = true)
+                }
             }
         }
         for (entry in importedLutCards) {
@@ -2896,11 +2907,29 @@ class CinemaCameraActivity : AppCompatActivity(),
                 glRenderer?.setCubeLut(entry.lut)
                 uiState = uiState.copy(lutEnabled = true, lutName = entry.title)
                 persistMonitoringPrefs()
-                renderState()
-                renderLookStrip()
+                refreshLutUiFast()
             }
         }
         lookCardThumbViews = thumbMap
+    }
+
+    private fun refreshLutUiFast() {
+        val stateWord = uiState.tileStateLabel(ParameterTile.LUT)
+        val isManual = uiState.controlState(ParameterTile.LUT) == ControlStateKind.MANUAL
+        val col = ContextCompat.getColor(
+            this,
+            if (isManual) R.color.erebus_amber else R.color.erebus_text_secondary
+        )
+        TextFitHelper.fitWhenLaidOut(tileLutValue, uiState.homeTileDisplayValue(ParameterTile.LUT), 13f, 11f, maxLines = 2)
+        tileLutValue.setTextColor(col)
+        tileLutIcon.setColorFilter(col)
+        tileStateViews[ParameterTile.LUT]?.let { stv ->
+            TextFitHelper.fitWhenLaidOut(stv, stateWord, 11f, 11f, maxLines = 2)
+            stv.setTextColor(col)
+        }
+        pushGlMonitoringState()
+        glSurfaceView?.requestRender()
+        renderLookStrip()
     }
 
     private fun togglePhotoFilterEnabled() {
@@ -2910,16 +2939,15 @@ class CinemaCameraActivity : AppCompatActivity(),
         if (next) {
             ensureActivePhotoFilterLutLoaded()
         }
-        renderState()
-        renderLookStrip()
+        refreshLutUiFast()
     }
 
     private fun selectPhotoFilter(spec: PhotoFilterSpec) {
+        if (uiState.photoFilterEnabled && uiState.selectedPhotoFilterId == spec.id) return
         uiState = uiState.copy(photoFilterEnabled = true, selectedPhotoFilterId = spec.id)
         persistMonitoringPrefs()
         ensureActivePhotoFilterLutLoaded(spec)
-        renderState()
-        renderLookStrip()
+        refreshLutUiFast()
     }
 
     private fun ensureActivePhotoFilterLutLoaded(spec: PhotoFilterSpec = PhotoFilterCatalog.findById(uiState.selectedPhotoFilterId)) {
@@ -2931,6 +2959,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 uploadedRendererLutTag = "filter:${spec.id}"
                 glRenderer?.setCubeLut(cached)
                 pushGlMonitoringState()
+                glSurfaceView?.requestRender()
             }
             return
         }
@@ -2945,6 +2974,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     uploadedRendererLutTag = "filter:${spec.id}"
                     glRenderer?.setCubeLut(loaded)
                     pushGlMonitoringState()
+                    glSurfaceView?.requestRender()
                 }
             }
         }
@@ -5113,7 +5143,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     } else {
                         hardwareCameraController?.updateControls(tierCtrl)
                     }
-                    Thread.sleep(90L)
+                    Thread.sleep(180L)
                     val h = runCatching {
                         cam.captureBurstSnapshot(tCount, maxOf(3500, tCount * 160 + 2000)) { c, _ ->
                             postToMainIfAlive {

@@ -159,6 +159,8 @@ uniform int uRowStride;
 uniform int uPixelFormat;   // 0=RAW10, 1=RAW12, 2=RAW16
 uniform int uCfaPattern;    // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
 uniform int uRotationDeg;   // 0, 90, 180, 270
+uniform int uAspectRotationDeg; // 0, 90, 180, 270 for display/crop aspect
+uniform int uOesInvertY;    // 1 = invert top-down Y before uOesTexMatrix (standard SurfaceTexture), 0 = no invert
 uniform float uViewportAspect;
 uniform int uScopeMode;     // 0=display, 1=scope FBO (no overlays/zoom)
 
@@ -356,8 +358,8 @@ bool computeSensorUv(out vec2 outSensorUv) {
     vec2 uv = vUv;
     vec2 cropSpan = (uBurnCrop == 1) ? max(vec2(0.01), uCropBounds.zw - uCropBounds.xy) : vec2(1.0);
     if (uScopeMode == 0) {
-        float baseImgW = (uRotationDeg == 90 || uRotationDeg == 270) ? float(uImageSize.y) : float(uImageSize.x);
-        float baseImgH = (uRotationDeg == 90 || uRotationDeg == 270) ? float(uImageSize.x) : float(uImageSize.y);
+        float baseImgW = (uAspectRotationDeg == 90 || uAspectRotationDeg == 270) ? float(uImageSize.y) : float(uImageSize.x);
+        float baseImgH = (uAspectRotationDeg == 90 || uAspectRotationDeg == 270) ? float(uImageSize.x) : float(uImageSize.y);
         float imgW = baseImgW * cropSpan.x;
         float imgH = baseImgH * cropSpan.y;
         float imgAspect = imgW / max(1.0, imgH);
@@ -554,7 +556,8 @@ uniform mat4 uOesTexMatrix;
 uniform vec3 uOesWbDelta;
 """ + SHARED_UNIFORMS_AND_MATH_GLSL + """
 vec2 mapOesUv(vec2 sensorUv) {
-    vec4 t = uOesTexMatrix * vec4(sensorUv.x, 1.0 - sensorUv.y, 0.0, 1.0);
+    float y = (uOesInvertY == 0) ? sensorUv.y : (1.0 - sensorUv.y);
+    vec4 t = uOesTexMatrix * vec4(sensorUv.x, y, 0.0, 1.0);
     return clamp(t.xy, 0.0, 1.0);
 }
 
@@ -580,6 +583,38 @@ void main() {
     fragColor = finishMonitoringPass(linearRec709, peakGrad);
 }
 """
+        /**
+         * Decomposes SurfaceTexture.getTransformMatrix(m) into:
+         * - oesInvertY (1 when standard bottom-up GL->top-down buffer flip is baked into m, 0 if identity/unflipped)
+         * - remaining uvRotationDeg so (rotateScreenUv + oesTexMatrix) yields [effectiveRot] without
+         *   double-rotating or inverting aspect ratio on Camera2 HALs that bake rotation into mTransform.
+         */
+        internal fun resolveOesRotationAndFlip(effectiveRot: Int, m: FloatArray): Pair<Int, Int> {
+            if (m.size < 6) return effectiveRot to 1
+            // Linear map with invertY = 1 (passes (x, 1-y)):
+            // tx = m0*x - m4*y, ty = m1*x - m5*y
+            var a = m[0]
+            var b = -m[4]
+            var c = m[1]
+            var d = -m[5]
+            var invertY = 1
+            val det = a * d - b * c
+            if (det < 0f) {
+                // OES matrix lacked standard Y-flip (e.g. identity) or included mirror flip;
+                // drop the pre-invert so determinant is positive and image stays upright.
+                b = m[4]
+                d = m[5]
+                invertY = 0
+            }
+            val halRotDeg = if (kotlin.math.abs(a) >= kotlin.math.abs(c) && kotlin.math.abs(d) >= kotlin.math.abs(b)) {
+                if (a >= 0f && d >= 0f) 0 else 180
+            } else {
+                if (b > 0f && c < 0f) 90 else 270
+            }
+            val uvRotDeg = ((effectiveRot - halRotDeg) % 360 + 360) % 360
+            return uvRotDeg to invertY
+        }
+
         internal fun compileProgramShared(vsSrc: String, fsSrc: String): Int {
             val vs = compileShaderShared(GLES30.GL_VERTEX_SHADER, vsSrc)
             val fs = compileShaderShared(GLES30.GL_FRAGMENT_SHADER, fsSrc)
@@ -625,6 +660,8 @@ void main() {
         val uPixelFormatLoc = GLES30.glGetUniformLocation(prog, "uPixelFormat")
         val uCfaPatternLoc = GLES30.glGetUniformLocation(prog, "uCfaPattern")
         val uRotationDegLoc = GLES30.glGetUniformLocation(prog, "uRotationDeg")
+        val uAspectRotationDegLoc = GLES30.glGetUniformLocation(prog, "uAspectRotationDeg")
+        val uOesInvertYLoc = GLES30.glGetUniformLocation(prog, "uOesInvertY")
         val uViewportAspectLoc = GLES30.glGetUniformLocation(prog, "uViewportAspect")
         val uScopeModeLoc = GLES30.glGetUniformLocation(prog, "uScopeMode")
         val uBlackLevelLoc = GLES30.glGetUniformLocation(prog, "uBlackLevel")
@@ -1174,7 +1211,14 @@ void main() {
         GLES30.glUniform1i(u.uRowStrideLoc, frameInts[2])
         GLES30.glUniform1i(u.uPixelFormatLoc, frameInts[3])
         GLES30.glUniform1i(u.uCfaPatternLoc, frameInts[4])
-        GLES30.glUniform1i(u.uRotationDegLoc, effectiveRot)
+        val (uvRotDeg, oesInvertY) = if (useOes) {
+            resolveOesRotationAndFlip(effectiveRot, oesTexMatrix)
+        } else {
+            effectiveRot to 1
+        }
+        GLES30.glUniform1i(u.uRotationDegLoc, uvRotDeg)
+        if (u.uAspectRotationDegLoc >= 0) GLES30.glUniform1i(u.uAspectRotationDegLoc, effectiveRot)
+        if (u.uOesInvertYLoc >= 0) GLES30.glUniform1i(u.uOesInvertYLoc, oesInvertY)
 
         GLES30.glUniform4f(u.uBlackLevelLoc, frameFloats[0], frameFloats[1], frameFloats[2], frameFloats[3])
         GLES30.glUniform1f(u.uWhiteLevelLoc, frameFloats[4])

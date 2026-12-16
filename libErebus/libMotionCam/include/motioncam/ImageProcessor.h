@@ -187,6 +187,20 @@ namespace motioncam {
         
         static std::vector<cv::Rect2f> detectFaces(const RawImageBuffer& buffer, const RawCameraMetadata& cameraMetadata);
 
+        static void applyLookChainLinearRec709(float& r,
+                                                float& g,
+                                                float& b,
+                                                const int curveMode,
+                                                const bool monitorAsRec709,
+                                                const float* rec709ToTarget3x3,
+                                                const float* targetToRec7093x3,
+                                                const int lutSize,
+                                                const float* lutRgbData,
+                                                const float* domainMin3,
+                                                const float* domainMax3,
+                                                const float colorChroma = 1.0f,
+                                                const float colorShadow = 0.0f);
+
         static cv::Mat renderFilteredBgrFromBayer16(const cv::Mat& bayerU16,
                                                      const RawCameraMetadata& cameraMetadata,
                                                      const RawImageMetadata& imageMetadata,
@@ -198,7 +212,24 @@ namespace motioncam {
                                                      const int lutSize,
                                                      const float* lutRgbData,
                                                      const float* domainMin3,
-                                                     const float* domainMax3);
+                                                     const float* domainMax3,
+                                                     const float colorChroma = 1.0f,
+                                                     const float colorShadow = 0.0f);
+
+        static cv::Mat renderFilteredPreviewBgrFromBayer16(const cv::Mat& bayerU16,
+                                                            const RawCameraMetadata& cameraMetadata,
+                                                            const RawImageMetadata& imageMetadata,
+                                                            const int maxLongEdgePx,
+                                                            const int curveMode,
+                                                            const bool monitorAsRec709,
+                                                            const float* rec709ToTarget3x3,
+                                                            const float* targetToRec7093x3,
+                                                            const int lutSize,
+                                                            const float* lutRgbData,
+                                                            const float* domainMin3,
+                                                            const float* domainMax3,
+                                                            const float colorChroma = 1.0f,
+                                                            const float colorShadow = 0.0f);
 
         static cv::Mat renderFilteredLinearRgb16FromBayer16(const cv::Mat& bayerU16,
                                                             const RawCameraMetadata& cameraMetadata,

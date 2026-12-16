@@ -105,6 +105,38 @@ namespace motioncam {
                       ZipWriter& zipWriter,
                       const std::string& outputName);
 
+        struct DngLutProfileConfig {
+            std::string profileName = "Erebus Look";
+            int curveMode = 0;
+            bool monitorAsRec709 = false;
+            const float* rec709ToTarget3x3 = nullptr;
+            const float* targetToRec7093x3 = nullptr;
+            int lutSize = 0;
+            const float* lutRgbData = nullptr;
+            const float* domainMin3 = nullptr;
+            const float* domainMax3 = nullptr;
+            float colorChroma = 1.0f;
+            float colorShadow = 0.0f;
+        };
+
+        void WriteDngWithLut(cv::Mat rawImage,
+                             const RawCameraMetadata& cameraMetadata,
+                             const RawImageMetadata& imageMetadata,
+                             const ScreenOrientation orientation,
+                             const bool enableCompression,
+                             const bool saveShadingMap,
+                             const DngLutProfileConfig& lutConfig,
+                             const int fd);
+
+        void WriteDngWithLut(cv::Mat rawImage,
+                             const RawCameraMetadata& cameraMetadata,
+                             const RawImageMetadata& imageMetadata,
+                             const ScreenOrientation orientation,
+                             const bool enableCompression,
+                             const bool saveShadingMap,
+                             const DngLutProfileConfig& lutConfig,
+                             const std::string& outputPath);
+
         void WriteFilteredLinearDng(const cv::Mat& linearRgb16,
                                     const RawCameraMetadata& cameraMetadata,
                                     const RawImageMetadata& imageMetadata,

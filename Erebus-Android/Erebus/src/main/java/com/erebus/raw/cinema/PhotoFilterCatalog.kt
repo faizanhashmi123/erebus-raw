@@ -12,6 +12,8 @@ package com.erebus.raw.cinema
 import android.content.res.AssetManager
 import com.erebus.raw.monitoring.CubeLut3D
 import com.erebus.raw.monitoring.CubeLutParser
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Film simulation 3D LUT pack bundled strictly for RAW PHOTO mode.
@@ -312,9 +314,29 @@ object PhotoFilterCatalog {
     )
 
     private val cacheLock = Any()
-    private val lutCache = object : LinkedHashMap<String, CubeLut3D>(32, 0.75f, true) {
+    private val preloadStarted = AtomicBoolean(false)
+    private val preloadExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ErebusLutPreload").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
+    private val lutCache = object : LinkedHashMap<String, CubeLut3D>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CubeLut3D>?): Boolean =
-            size > 24
+            size > 64
+    }
+
+    /**
+     * Parses and caches all bundled .cube LUTs asynchronously once so tapping back and forth
+     * between film filters is instantaneous with zero asset I/O or GC stalls.
+     */
+    fun preloadAllAsync(assets: AssetManager) {
+        if (!preloadStarted.compareAndSet(false, true)) return
+        preloadExecutor.execute {
+            for (spec in FILTERS) {
+                getOrLoadLut(assets, spec)
+            }
+        }
     }
 
     fun findById(id: String?): PhotoFilterSpec =

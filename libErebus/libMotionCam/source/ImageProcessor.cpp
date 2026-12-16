@@ -2493,6 +2493,7 @@ namespace motioncam {
                     float linR = std::max(0.0f, m00 * r + m01 * g + m02 * b);
                     float linG = std::max(0.0f, m10 * r + m11 * g + m12 * b);
                     float linB = std::max(0.0f, m20 * r + m21 * g + m22 * b);
+                    float gr = 0.0f, gg = 0.0f, gb = 0.0f;
                     if (std::abs(colorShadow) > 1e-4f) {
                         const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
                         const float shadowMask = std::exp(-lum * 8.0f);
@@ -2515,9 +2516,9 @@ namespace motioncam {
                     const float tB = (curveMode == 9) ? (tMat[6]*linR + tMat[7]*linG + tMat[8]*linB)
                                                       : std::max(0.0f, tMat[6]*linR + tMat[7]*linG + tMat[8]*linB);
 
-                    float gr = encodeCurveCpp(tR, curveMode);
-                    float gg = encodeCurveCpp(tG, curveMode);
-                    float gb = encodeCurveCpp(tB, curveMode);
+                    gr = encodeCurveCpp(tR, curveMode);
+                    gg = encodeCurveCpp(tG, curveMode);
+                    gb = encodeCurveCpp(tB, curveMode);
 
                     if (useLut) {
                         sampleLut3DTrilinear(gr, gg, gb, lutSize, lutRgbData, dMin, dMax, gr, gg, gb);
@@ -2566,6 +2567,77 @@ namespace motioncam {
         return outMat;
     }
 
+    void ImageProcessor::applyLookChainLinearRec709(
+        float& r,
+        float& g,
+        float& b,
+        const int curveMode,
+        const bool monitorAsRec709,
+        const float* rec709ToTarget3x3,
+        const float* targetToRec7093x3,
+        const int lutSize,
+        const float* lutRgbData,
+        const float* domainMin3,
+        const float* domainMax3,
+        const float colorChroma,
+        const float colorShadow)
+    {
+        static const float kIdent[9] = { 1,0,0, 0,1,0, 0,0,1 };
+        const float* tMat = rec709ToTarget3x3 ? rec709ToTarget3x3 : kIdent;
+        const float* invMat = targetToRec7093x3 ? targetToRec7093x3 : kIdent;
+        const float dMinDef[3] = { 0.0f, 0.0f, 0.0f };
+        const float dMaxDef[3] = { 1.0f, 1.0f, 1.0f };
+        const float* dMin = domainMin3 ? domainMin3 : dMinDef;
+        const float* dMax = domainMax3 ? domainMax3 : dMaxDef;
+        const bool useLut = (lutSize >= 2 && lutRgbData != nullptr);
+
+        float linR = std::max(0.0f, r);
+        float linG = std::max(0.0f, g);
+        float linB = std::max(0.0f, b);
+        if (std::abs(colorShadow) > 1e-4f) {
+            const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
+            const float shadowMask = std::exp(-lum * 8.0f);
+            const float lift = colorShadow * 0.08f * shadowMask;
+            linR = std::max(0.0f, linR + lift);
+            linG = std::max(0.0f, linG + lift);
+            linB = std::max(0.0f, linB + lift);
+        }
+        if (std::abs(colorChroma - 1.0f) > 1e-4f) {
+            const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
+            linR = std::max(0.0f, lum + (linR - lum) * colorChroma);
+            linG = std::max(0.0f, lum + (linG - lum) * colorChroma);
+            linB = std::max(0.0f, lum + (linB - lum) * colorChroma);
+        }
+
+        const float tR = (curveMode == 9) ? (tMat[0]*linR + tMat[1]*linG + tMat[2]*linB)
+                                          : std::max(0.0f, tMat[0]*linR + tMat[1]*linG + tMat[2]*linB);
+        const float tG = (curveMode == 9) ? (tMat[3]*linR + tMat[4]*linG + tMat[5]*linB)
+                                          : std::max(0.0f, tMat[3]*linR + tMat[4]*linG + tMat[5]*linB);
+        const float tB = (curveMode == 9) ? (tMat[6]*linR + tMat[7]*linG + tMat[8]*linB)
+                                          : std::max(0.0f, tMat[6]*linR + tMat[7]*linG + tMat[8]*linB);
+
+        float gr = encodeCurveCpp(tR, curveMode);
+        float gg = encodeCurveCpp(tG, curveMode);
+        float gb = encodeCurveCpp(tB, curveMode);
+        if (useLut) {
+            sampleLut3DTrilinear(gr, gg, gb, lutSize, lutRgbData, dMin, dMax, gr, gg, gb);
+        }
+        if (monitorAsRec709 && curveMode != 0) {
+            const float dr = decodeCurveCpp(gr, curveMode);
+            const float dg = decodeCurveCpp(gg, curveMode);
+            const float db = decodeCurveCpp(gb, curveMode);
+            const float rr = std::max(0.0f, invMat[0]*dr + invMat[1]*dg + invMat[2]*db);
+            const float rg = std::max(0.0f, invMat[3]*dr + invMat[4]*dg + invMat[5]*db);
+            const float rb = std::max(0.0f, invMat[6]*dr + invMat[7]*dg + invMat[8]*db);
+            gr = encodeCurveCpp(rr, 0);
+            gg = encodeCurveCpp(rg, 0);
+            gb = encodeCurveCpp(rb, 0);
+        }
+        r = std::max(0.0f, std::min(1.0f, decodeCurveCpp(gr, 0)));
+        g = std::max(0.0f, std::min(1.0f, decodeCurveCpp(gg, 0)));
+        b = std::max(0.0f, std::min(1.0f, decodeCurveCpp(gb, 0)));
+    }
+
     cv::Mat ImageProcessor::renderFilteredBgrFromBayer16(
         const cv::Mat& bayerU16,
         const RawCameraMetadata& cameraMetadata,
@@ -2578,11 +2650,14 @@ namespace motioncam {
         const int lutSize,
         const float* lutRgbData,
         const float* domainMin3,
-        const float* domainMax3)
+        const float* domainMax3,
+        const float colorChroma,
+        const float colorShadow)
     {
         cv::Mat bgr = renderFilteredCoreFromBayer16(
             bayerU16, cameraMetadata, imageMetadata, curveMode, monitorAsRec709,
-            rec709ToTarget3x3, targetToRec7093x3, lutSize, lutRgbData, domainMin3, domainMax3, false);
+            rec709ToTarget3x3, targetToRec7093x3, lutSize, lutRgbData, domainMin3, domainMax3, false,
+            colorChroma, colorShadow);
         if (bgr.empty()) return bgr;
 
         cv::Mat rotated;
@@ -2600,6 +2675,67 @@ namespace motioncam {
             default:
                 return bgr;
         }
+    }
+
+    cv::Mat ImageProcessor::renderFilteredPreviewBgrFromBayer16(
+        const cv::Mat& bayerU16,
+        const RawCameraMetadata& cameraMetadata,
+        const RawImageMetadata& imageMetadata,
+        const int maxLongEdgePx,
+        const int curveMode,
+        const bool monitorAsRec709,
+        const float* rec709ToTarget3x3,
+        const float* targetToRec7093x3,
+        const int lutSize,
+        const float* lutRgbData,
+        const float* domainMin3,
+        const float* domainMax3,
+        const float colorChroma,
+        const float colorShadow)
+    {
+        if (bayerU16.empty() || bayerU16.type() != CV_16U || bayerU16.cols < 16 || bayerU16.rows < 16) {
+            return cv::Mat();
+        }
+        const int longSide = std::max(bayerU16.cols, bayerU16.rows);
+        const int blockStep = std::max(1, longSide / std::max(64, maxLongEdgePx));
+        if (blockStep <= 1) {
+            return renderFilteredCoreFromBayer16(
+                bayerU16, cameraMetadata, imageMetadata, curveMode, monitorAsRec709,
+                rec709ToTarget3x3, targetToRec7093x3, lutSize, lutRgbData, domainMin3, domainMax3, false,
+                colorChroma, colorShadow);
+        }
+        // Bayer-preserving 2x2 block subsample: keeps exact CFA phase while reducing preview work by (blockStep^2)x
+        const int subW = std::max(16, ((bayerU16.cols / (2 * blockStep)) * 2));
+        const int subH = std::max(16, ((bayerU16.rows / (2 * blockStep)) * 2));
+        cv::Mat subBayer(subH, subW, CV_16U);
+        const int pxStride = blockStep * 2;
+        for (int by = 0; by < subH; by += 2) {
+            const int sy = (by / 2) * pxStride;
+            const uint16_t* s0 = bayerU16.ptr<uint16_t>(sy);
+            const uint16_t* s1 = bayerU16.ptr<uint16_t>(sy + 1);
+            uint16_t* d0 = subBayer.ptr<uint16_t>(by);
+            uint16_t* d1 = subBayer.ptr<uint16_t>(by + 1);
+            for (int bx = 0; bx < subW; bx += 2) {
+                const int sx = (bx / 2) * pxStride;
+                d0[bx]     = s0[sx];
+                d0[bx + 1] = s0[sx + 1];
+                d1[bx]     = s1[sx];
+                d1[bx + 1] = s1[sx + 1];
+            }
+        }
+        RawImageMetadata previewMeta = imageMetadata;
+        if (previewMeta.exportBurnCrop && previewMeta.exportCropWidth >= 16 && previewMeta.exportCropHeight >= 16) {
+            const double scaleX = static_cast<double>(subW) / static_cast<double>(bayerU16.cols);
+            const double scaleY = static_cast<double>(subH) / static_cast<double>(bayerU16.rows);
+            previewMeta.exportCropLeft = static_cast<int>(std::floor(previewMeta.exportCropLeft * scaleX)) & ~1;
+            previewMeta.exportCropTop = static_cast<int>(std::floor(previewMeta.exportCropTop * scaleY)) & ~1;
+            previewMeta.exportCropWidth = std::max(16, static_cast<int>(std::round(previewMeta.exportCropWidth * scaleX)) & ~1);
+            previewMeta.exportCropHeight = std::max(16, static_cast<int>(std::round(previewMeta.exportCropHeight * scaleY)) & ~1);
+        }
+        return renderFilteredCoreFromBayer16(
+            subBayer, cameraMetadata, previewMeta, curveMode, monitorAsRec709,
+            rec709ToTarget3x3, targetToRec7093x3, lutSize, lutRgbData, domainMin3, domainMax3, false,
+            colorChroma, colorShadow);
     }
 
     cv::Mat ImageProcessor::renderFilteredLinearRgb16FromBayer16(

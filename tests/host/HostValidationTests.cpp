@@ -1275,6 +1275,142 @@ void testSuperResBurstAndGhostRejection(const std::string& outDir) {
               << (merged2x.meanGhostFraction * 100.0) << "%, tripod fallback) verified.\n";
 }
 
+void testHdrBracketAndLutBayerDng(const std::string& outDir) {
+    motioncam::FakeCameraConfig cfg;
+    cfg.width = 640;
+    cfg.height = 480;
+    motioncam::FakeCameraSource src(cfg);
+    auto camMeta = src.buildCameraMetadata();
+
+    const int w = cfg.width;
+    const int h = cfg.height;
+    auto makeEvRaw10 = [&](int idx, double evStops, float dx, float dy) -> std::shared_ptr<motioncam::RawImageBuffer> {
+        const double gainScale = std::pow(2.0, evStops);
+        std::vector<uint16_t> bayerU16(static_cast<size_t>(w) * static_cast<size_t>(h));
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const float fx = (static_cast<float>(x) + dx) / static_cast<float>(w);
+                const float fy = (static_cast<float>(y) + dy) / static_cast<float>(h);
+                // Bright window highlight (0.95 linear at 0 EV -> clips 0 EV & +2 EV, only clean in -2 EV!)
+                // + smooth shadow gradient on left
+                float sceneLin = 0.04f + 0.35f * fx;
+                if (fx > 0.55f && fx < 0.85f && fy > 0.25f && fy < 0.75f) {
+                    sceneLin = 0.75f + 0.65f * ((fx - 0.55f) / 0.30f);
+                }
+                const float exposed = static_cast<float>(sceneLin * gainScale);
+                const int code = std::max(64, std::min(1023, static_cast<int>(std::lround(64.0f + exposed * 959.0f))));
+                bayerU16[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(code);
+            }
+        }
+        const int stride = (w * 5) / 4;
+        auto rawBuf = std::make_shared<motioncam::RawImageBuffer>(
+            std::make_unique<motioncam::NativeHostBuffer>(static_cast<size_t>(stride) * h));
+        rawBuf->width = w;
+        rawBuf->height = h;
+        rawBuf->rowStride = stride;
+        rawBuf->pixelFormat = motioncam::PixelFormat::RAW10;
+        rawBuf->metadata.timestampNs = 2000000000LL + static_cast<int64_t>(idx) * 33333333LL;
+        rawBuf->metadata.iso = 100;
+        rawBuf->metadata.exposureTime = static_cast<int64_t>(std::llround(10000000.0 * gainScale));
+        rawBuf->metadata.asShot = cv::Vec3f(0.55f, 1.0f, 0.61f);
+        rawBuf->metadata.screenOrientation = motioncam::ScreenOrientation::LANDSCAPE;
+
+        uint8_t* dst = rawBuf->data->lock(true);
+        for (int y = 0; y < h; ++y) {
+            uint8_t* row = dst + static_cast<size_t>(y) * stride;
+            const uint16_t* sRow = bayerU16.data() + static_cast<size_t>(y) * w;
+            for (int g = 0; g < w / 4; ++g) {
+                uint8_t lsb = 0;
+                for (int p = 0; p < 4; ++p) {
+                    const uint16_t v = sRow[g * 4 + p];
+                    row[g * 5 + p] = static_cast<uint8_t>((v >> 2) & 0xFFu);
+                    lsb |= static_cast<uint8_t>((v & 0x03u) << (p * 2));
+                }
+                row[g * 5 + 4] = lsb;
+            }
+        }
+        rawBuf->data->unlock();
+        rawBuf->data->setValidRange(0, static_cast<size_t>(stride) * h);
+        return rawBuf;
+    };
+
+    // 1. HDR Bracket (4x -2 EV, 4x 0 EV, 4x +2 EV) in 2x (48 MP+ path) -> verify NO zero-holes or tile-boundary seams!
+    std::vector<std::shared_ptr<motioncam::RawImageBuffer>> hdrBurst;
+    const float sx[4] = { 0.0f, 0.5f, 0.1f, 0.7f };
+    const float sy[4] = { 0.0f, 0.2f, 0.6f, 0.7f };
+    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(i, -2.0, sx[i], sy[i]));
+    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(4 + i, 0.0, sx[i], sy[i]));
+    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(8 + i, +2.0, sx[i], sy[i]));
+
+    motioncam::SuperResMergeConfig hdrCfg;
+    hdrCfg.scaleFactor = 2;
+    hdrCfg.hdrBracket = true;
+    auto hdrMerged = motioncam::SuperResEngine::mergeBurst(hdrBurst, camMeta, hdrCfg);
+    EREBUS_REQUIRE(hdrMerged.success);
+    EREBUS_REQUIRE(hdrMerged.isLinearRgb);
+    EREBUS_REQUIRE(hdrMerged.outWidth == w * 2 && hdrMerged.outHeight == h * 2);
+
+    // Inspect highlight box interior vs tile boundary seams: no channel drop/hole (min inside highlight > 0.35 * 65535)
+    // and smooth horizontal step across 32px tile boundaries
+    uint16_t minHighlight = 65535;
+    double maxTileEdgeJump = 0.0;
+    for (int y = hdrMerged.outHeight / 3; y < (2 * hdrMerged.outHeight) / 3; y += 2) {
+        const uint16_t* row = hdrMerged.outLinearRgb16.ptr<uint16_t>(y);
+        for (int x = (hdrMerged.outWidth * 60) / 100; x < (hdrMerged.outWidth * 80) / 100; ++x) {
+            minHighlight = std::min(minHighlight, row[x * 3 + 1]);
+            if (x > 4 && (x % 32) == 0) {
+                const double gPrev = static_cast<double>(row[(x - 1) * 3 + 1]);
+                const double gCurr = static_cast<double>(row[x * 3 + 1]);
+                maxTileEdgeJump = std::max(maxTileEdgeJump, std::abs(gCurr - gPrev) / 65535.0);
+            }
+        }
+    }
+    EREBUS_REQUIRE(minHighlight > 20000);
+    EREBUS_REQUIRE(maxTileEdgeJump < 0.05);
+
+    const std::string hdrPath = outDir + "/hdr_bracket_2x.dng";
+    motioncam::util::WriteFilteredLinearDng(
+        hdrMerged.outLinearRgb16, camMeta, hdrMerged.refMetadata,
+        motioncam::ScreenOrientation::LANDSCAPE, true, hdrPath);
+
+    // 2. WriteDngWithLut -> must keep true Bayer RAW + embedded LookTable + ToneCurve + JPEG Preview!
+    std::vector<uint16_t> baseU16;
+    motioncam::FakeCameraSource::unpackBayerToU16(*hdrBurst[4], baseU16);
+    cv::Mat bayerMat(h, w, CV_16U, baseU16.data());
+
+    // Build small warm film 4x4x4 LUT in [0, 1]^3
+    const int L = 4;
+    std::vector<float> lut(static_cast<size_t>(L) * L * L * 3);
+    for (int b = 0; b < L; ++b) {
+        for (int g = 0; g < L; ++g) {
+            for (int r = 0; r < L; ++r) {
+                const size_t idx = (static_cast<size_t>(b) * L * L + static_cast<size_t>(g) * L + r) * 3;
+                const float fr = static_cast<float>(r) / (L - 1);
+                const float fg = static_cast<float>(g) / (L - 1);
+                const float fb = static_cast<float>(b) / (L - 1);
+                lut[idx + 0] = std::min(1.0f, 0.02f + 0.98f * std::pow(fr, 0.90f));
+                lut[idx + 1] = std::min(1.0f, 0.015f + 0.97f * fg);
+                lut[idx + 2] = std::min(1.0f, 0.01f + 0.92f * std::pow(fb, 1.08f));
+            }
+        }
+    }
+    motioncam::util::DngLutProfileConfig lutCfg;
+    lutCfg.profileName = "Erebus 35mm Film";
+    lutCfg.curveMode = 0; // Rec.709
+    lutCfg.lutSize = L;
+    lutCfg.lutRgbData = lut.data();
+    const std::string lutDngPath = outDir + "/lut_bayer_raw.dng";
+    motioncam::util::WriteDngWithLut(
+        bayerMat, camMeta, hdrBurst[4]->metadata,
+        motioncam::ScreenOrientation::PORTRAIT, false, true, lutCfg, lutDngPath);
+
+    struct stat lutSt{};
+    EREBUS_REQUIRE(::stat(lutDngPath.c_str(), &lutSt) == 0 && lutSt.st_size > 100000);
+    std::cout << "[PASS] HDR Bracket 2x seam-free (minHighlight=" << minHighlight
+              << ", maxTileEdgeJump=" << maxTileEdgeJump
+              << ") & true Bayer DNG with LookTable + JPEG preview verified.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1295,6 +1431,7 @@ int main(int argc, char** argv) {
     testFilteredPhotoPipelineFromBayer16();
     testKelvinNeutralRoundTripRealMatrices();
     testSuperResBurstAndGhostRejection(outDir);
+    testHdrBracketAndLutBayerDng(outDir);
 
     std::cout << "ALL_HOST_CPP_TESTS_PASSED\n";
     return 0;

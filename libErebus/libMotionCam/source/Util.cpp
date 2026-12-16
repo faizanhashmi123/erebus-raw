@@ -1,11 +1,13 @@
 #include "motioncam/Util.h"
 #include "motioncam/Exceptions.h"
+#include "motioncam/ImageProcessor.h"
 #include "motioncam/RawImageMetadata.h"
 #include "motioncam/RawImageBuffer.h"
 #include "motioncam/RawCameraMetadata.h"
 #include "motioncam/RawContainer.h"
 #include "motioncam/Measure.h"
 
+#include <cmath>
 #include <fstream>
 #include <zstd.h>
 
@@ -16,6 +18,11 @@
 #include <dng/dng_host.h>
 #include <dng/dng_negative.h>
 #include <dng/dng_camera_profile.h>
+#include <dng/dng_color_space.h>
+#include <dng/dng_hue_sat_map.h>
+#include <dng/dng_tone_curve.h>
+#include <dng/dng_tag_values.h>
+#include <dng/dng_utils.h>
 #include <dng/dng_file_stream.h>
 #include <dng/dng_memory_stream.h>
 #include <dng/dng_image_writer.h>
@@ -563,13 +570,172 @@ namespace motioncam {
             }
         }
 
-        void WriteDng(cv::Mat rawImage,
-                      const RawCameraMetadata& cameraMetadata,
-                      const RawImageMetadata& imageMetadata,
-                      const ScreenOrientation orientation,
-                      const bool enableCompression,
-                      const bool saveShadingMap,
-                      dng_stream& dngStream)
+        static bool appendJpegPreviewFromBgr8(
+                dng_host& host,
+                dng_preview_list& previewList,
+                const cv::Mat& bgr8,
+                const int maxLongSide,
+                const bool isPrimary,
+                const char* settingsName = nullptr)
+        {
+            if (bgr8.empty() || bgr8.type() != CV_8UC3) return false;
+            const int w = bgr8.cols;
+            const int h = bgr8.rows;
+            int outW = w;
+            int outH = h;
+            if (w >= h && w > maxLongSide) {
+                outW = maxLongSide;
+                outH = std::max(16, (h * maxLongSide) / w);
+            } else if (h > w && h > maxLongSide) {
+                outH = maxLongSide;
+                outW = std::max(16, (w * maxLongSide) / h);
+            }
+            cv::Mat resized = (outW == w && outH == h) ? bgr8 : cv::Mat();
+            if (resized.empty()) {
+                cv::resize(bgr8, resized, cv::Size(outW, outH), 0.0, 0.0, cv::INTER_AREA);
+            }
+            std::vector<uint8_t> jpgBytes;
+            std::vector<int> jpgParams{ cv::IMWRITE_JPEG_QUALITY, isPrimary ? 88 : 82 };
+            if (!cv::imencode(".jpg", resized, jpgBytes, jpgParams) || jpgBytes.empty()) {
+                return false;
+            }
+            AutoPtr<dng_jpeg_preview> jpegPreview(new dng_jpeg_preview());
+            jpegPreview->fInfo.fIsPrimary = isPrimary;
+            jpegPreview->fInfo.fApplicationName.Set("Erebus RAW");
+            if (settingsName != nullptr && settingsName[0] != '\0') {
+                jpegPreview->fInfo.fSettingsName.Set(settingsName);
+            }
+            jpegPreview->fInfo.fColorSpace = previewColorSpace_sRGB;
+            jpegPreview->fPreviewSize = dng_point(outH, outW);
+            jpegPreview->fPhotometricInterpretation = piYCbCr;
+            jpegPreview->fYCbCrSubSampling = dng_point(2, 2);
+            jpegPreview->fYCbCrPositioning = 2;
+            jpegPreview->fCompressedData.Reset(host.Allocate(static_cast<uint32>(jpgBytes.size())));
+            std::memcpy(jpegPreview->fCompressedData->Buffer(), jpgBytes.data(), jpgBytes.size());
+            AutoPtr<dng_preview> basePreview(jpegPreview.Release());
+            previewList.Append(basePreview);
+            return true;
+        }
+
+        static inline float srgbEncodeScalar(float lin) {
+            lin = std::max(0.0f, lin);
+            return (lin <= 0.0031308f) ? (12.92f * lin) : (1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f);
+        }
+
+        static inline float srgbDecodeScalar(float enc) {
+            enc = std::max(0.0f, enc);
+            return (enc <= 0.04045f) ? (enc / 12.92f) : std::pow((enc + 0.055f) / 1.055f, 2.4f);
+        }
+
+        static void applyLutToDngCameraProfile(dng_camera_profile& profile, const DngLutProfileConfig& cfg) {
+            const dng_matrix proToSrgb = dng_space_sRGB::Get().MatrixFromPCS() * dng_space_ProPhoto::Get().MatrixToPCS();
+            const dng_matrix srgbToPro = dng_space_ProPhoto::Get().MatrixFromPCS() * dng_space_sRGB::Get().MatrixToPCS();
+
+            auto evalLutInProPhoto = [&](float rp, float gp, float bp, float& outRp, float& outGp, float& outBp) {
+                float r709 = static_cast<float>(proToSrgb[0][0] * rp + proToSrgb[0][1] * gp + proToSrgb[0][2] * bp);
+                float g709 = static_cast<float>(proToSrgb[1][0] * rp + proToSrgb[1][1] * gp + proToSrgb[1][2] * bp);
+                float b709 = static_cast<float>(proToSrgb[2][0] * rp + proToSrgb[2][1] * gp + proToSrgb[2][2] * bp);
+                ImageProcessor::applyLookChainLinearRec709(
+                    r709, g709, b709,
+                    cfg.curveMode, cfg.monitorAsRec709,
+                    cfg.rec709ToTarget3x3, cfg.targetToRec7093x3,
+                    cfg.lutSize, cfg.lutRgbData, cfg.domainMin3, cfg.domainMax3,
+                    cfg.colorChroma, cfg.colorShadow);
+                outRp = std::max(0.0f, static_cast<float>(srgbToPro[0][0] * r709 + srgbToPro[0][1] * g709 + srgbToPro[0][2] * b709));
+                outGp = std::max(0.0f, static_cast<float>(srgbToPro[1][0] * r709 + srgbToPro[1][1] * g709 + srgbToPro[1][2] * b709));
+                outBp = std::max(0.0f, static_cast<float>(srgbToPro[2][0] * r709 + srgbToPro[2][1] * g709 + srgbToPro[2][2] * b709));
+            };
+
+            // 1. Neutral ProfileToneCurve (monotone in linear ProPhoto [0, 1])
+            constexpr int kTonePts = 17;
+            dng_tone_curve toneCurve;
+            toneCurve.fCoord.resize(kTonePts);
+            std::vector<double> toneH(kTonePts), toneV(kTonePts);
+            for (int i = 0; i < kTonePts; ++i) {
+                const double uSrgb = static_cast<double>(i) / static_cast<double>(kTonePts - 1);
+                const double hLin = (i == 0) ? 0.0 : (i == kTonePts - 1) ? 1.0 : static_cast<double>(srgbDecodeScalar(static_cast<float>(uSrgb)));
+                float rp = 0.0f, gp = 0.0f, bp = 0.0f;
+                evalLutInProPhoto(static_cast<float>(hLin), static_cast<float>(hLin), static_cast<float>(hLin), rp, gp, bp);
+                double vLin = std::max(0.0, std::min(1.0, 0.2880 * rp + 0.7119 * gp + 0.0001 * bp));
+                if (i == kTonePts - 1) {
+                    vLin = std::max(vLin, 0.995);
+                }
+                if (i > 0 && vLin < toneV[i - 1]) {
+                    vLin = toneV[i - 1];
+                }
+                toneH[i] = hLin;
+                toneV[i] = std::min(1.0, vLin);
+                toneCurve.fCoord[i] = dng_point_real64(hLin, toneV[i]);
+            }
+            if (toneCurve.IsValid()) {
+                profile.SetToneCurve(toneCurve);
+            }
+
+            // Helper: invert monotone toneCurve(x) = y so LookTable (pre-ToneCurve) + ToneCurve compose cleanly
+            auto invertToneCurveLin = [&](float yTarget) -> float {
+                const double y = std::max(0.0, std::min(1.0, static_cast<double>(yTarget)));
+                if (y <= toneV.front()) return 0.0f;
+                if (y >= toneV.back()) return 1.0f;
+                for (int i = 1; i < kTonePts; ++i) {
+                    if (y <= toneV[i] && toneV[i] > toneV[i - 1] + 1e-6) {
+                        const double t = (y - toneV[i - 1]) / (toneV[i] - toneV[i - 1]);
+                        return static_cast<float>(toneH[i - 1] + t * (toneH[i] - toneH[i - 1]));
+                    }
+                }
+                return static_cast<float>(y);
+            };
+
+            // 2. 3D ProfileLookTable (encoding_sRGB for smooth V indexing)
+            constexpr uint32 kHues = 30;
+            constexpr uint32 kSats = 12;
+            constexpr uint32 kVals = 8;
+            dng_hue_sat_map lookTable;
+            lookTable.SetDivisions(kHues, kSats, kVals);
+            for (uint32 vIdx = 0; vIdx < kVals; ++vIdx) {
+                const float vSrgb = std::max(0.03f, static_cast<float>(vIdx) / static_cast<float>(kVals - 1));
+                const float vLin = srgbDecodeScalar(vSrgb);
+                for (uint32 hIdx = 0; hIdx < kHues; ++hIdx) {
+                    const float h06 = (static_cast<float>(hIdx) / static_cast<float>(kHues)) * 6.0f;
+                    for (uint32 sIdx = 0; sIdx < kSats; ++sIdx) {
+                        dng_hue_sat_map::HSBModify mod{ 0.0f, 1.0f, 1.0f };
+                        if (sIdx > 0) {
+                            const float sat = static_cast<float>(sIdx) / static_cast<float>(kSats - 1);
+                            real32 rp = 0.0f, gp = 0.0f, bp = 0.0f;
+                            DNG_HSVtoRGB(h06, sat, vLin, rp, gp, bp);
+                            float outRp = 0.0f, outGp = 0.0f, outBp = 0.0f;
+                            evalLutInProPhoto(rp, gp, bp, outRp, outGp, outBp);
+                            real32 hOut = 0.0f, sOut = 0.0f, vOutLin = 0.0f;
+                            DNG_RGBtoHSV(outRp, outGp, outBp, hOut, sOut, vOutLin);
+
+                            float dHue = (hOut - h06) * 60.0f;
+                            while (dHue > 180.0f) dHue -= 360.0f;
+                            while (dHue < -180.0f) dHue += 360.0f;
+                            mod.fHueShift = (sOut > 0.02f) ? std::max(-60.0f, std::min(60.0f, dHue)) : 0.0f;
+                            mod.fSatScale = std::max(0.0f, std::min(3.0f, sOut / sat));
+                            const float vPreLin = invertToneCurveLin(vOutLin);
+                            const float vPreSrgb = srgbEncodeScalar(vPreLin);
+                            mod.fValScale = std::max(0.25f, std::min(3.0f, vPreSrgb / vSrgb));
+                        }
+                        lookTable.SetDeltaKnownWriteable(hIdx, sIdx, vIdx, mod);
+                    }
+                }
+            }
+            profile.SetLookTableEncoding(encoding_sRGB);
+            profile.SetLookTable(lookTable);
+            if (!cfg.profileName.empty()) {
+                profile.SetName(cfg.profileName.c_str());
+            }
+        }
+
+        static void WriteDngInternal(
+                cv::Mat rawImage,
+                const RawCameraMetadata& cameraMetadata,
+                const RawImageMetadata& imageMetadata,
+                const ScreenOrientation orientation,
+                const bool enableCompression,
+                const bool saveShadingMap,
+                const DngLutProfileConfig* lutCfg,
+                dng_stream& dngStream)
         {
             const int fullW = rawImage.cols;
             const int fullH = rawImage.rows;
@@ -605,11 +771,17 @@ namespace motioncam {
             const auto& blackLevel = cameraMetadata.getBlackLevel(imageMetadata);
             
             // Create lens shading map for each channel
-            if(saveShadingMap) {
+            if(saveShadingMap && imageMetadata.shadingMap().size() >= 4) {
                 // Rearrange the shading map channels to match the sensor layout
                 const auto& rggbShadingMap = imageMetadata.shadingMap();
-                
-                for(int c = 0; c < 4; c++) {
+                bool shadingValid = true;
+                for (int c = 0; c < 4; ++c) {
+                    if (rggbShadingMap[c].empty() || rggbShadingMap[c].rows < 2 || rggbShadingMap[c].cols < 2) {
+                        shadingValid = false;
+                        break;
+                    }
+                }
+                for(int c = 0; shadingValid && c < 4; c++) {
                     const int mapRows = rggbShadingMap[c].rows;
                     const int mapCols = rggbShadingMap[c].cols;
                     dng_point channelGainMapPoints(mapRows, mapCols);
@@ -791,7 +963,34 @@ namespace motioncam {
             
             cameraProfile->SetName("Erebus RAW");
             cameraProfile->SetEmbedPolicy(pepAllowCopying);
-            
+
+            dng_preview_list previewList;
+            if (lutCfg != nullptr) {
+                applyLutToDngCameraProfile(*cameraProfile, *lutCfg);
+                RawImageMetadata previewMeta = imageMetadata;
+                previewMeta.exportBurnCrop = false;
+                cv::Mat previewBgr8 = ImageProcessor::renderFilteredPreviewBgrFromBayer16(
+                    rawImage,
+                    cameraMetadata,
+                    previewMeta,
+                    1024,
+                    lutCfg->curveMode,
+                    lutCfg->monitorAsRec709,
+                    lutCfg->rec709ToTarget3x3,
+                    lutCfg->targetToRec7093x3,
+                    lutCfg->lutSize,
+                    lutCfg->lutRgbData,
+                    lutCfg->domainMin3,
+                    lutCfg->domainMax3,
+                    lutCfg->colorChroma,
+                    lutCfg->colorShadow);
+                if (!previewBgr8.empty()) {
+                    const char* pname = lutCfg->profileName.empty() ? "Erebus Look" : lutCfg->profileName.c_str();
+                    appendJpegPreviewFromBgr8(host, previewList, previewBgr8, 256, false, pname);
+                    appendJpegPreviewFromBgr8(host, previewList, previewBgr8, 1024, true, pname);
+                }
+            }
+
             // This ensures profile is saved
             cameraProfile->SetWasReadFromDNG();
             
@@ -822,7 +1021,54 @@ namespace motioncam {
             // Write DNG file to disk
             AutoPtr<dng_image_writer> dngWriter(new dng_image_writer());
 
-            dngWriter->WriteDNG(host, dngStream, *negative.Get(), nullptr, dngVersion_SaveDefault, !enableCompression);
+            dngWriter->WriteDNG(
+                host,
+                dngStream,
+                *negative.Get(),
+                previewList.Count() > 0 ? &previewList : nullptr,
+                dngVersion_SaveDefault,
+                !enableCompression);
+        }
+
+        void WriteDng(cv::Mat rawImage,
+                      const RawCameraMetadata& cameraMetadata,
+                      const RawImageMetadata& imageMetadata,
+                      const ScreenOrientation orientation,
+                      const bool enableCompression,
+                      const bool saveShadingMap,
+                      dng_stream& dngStream)
+        {
+            WriteDngInternal(rawImage, cameraMetadata, imageMetadata, orientation, enableCompression, saveShadingMap, nullptr, dngStream);
+        }
+
+        void WriteDngWithLut(cv::Mat rawImage,
+                             const RawCameraMetadata& cameraMetadata,
+                             const RawImageMetadata& imageMetadata,
+                             const ScreenOrientation orientation,
+                             const bool enableCompression,
+                             const bool saveShadingMap,
+                             const DngLutProfileConfig& lutConfig,
+                             const std::string& outputPath)
+        {
+            dng_file_stream stream(outputPath.c_str(), true);
+            WriteDngInternal(rawImage, cameraMetadata, imageMetadata, orientation, enableCompression, saveShadingMap, &lutConfig, stream);
+            stream.Flush();
+        }
+
+        void WriteDngWithLut(cv::Mat rawImage,
+                             const RawCameraMetadata& cameraMetadata,
+                             const RawImageMetadata& imageMetadata,
+                             const ScreenOrientation orientation,
+                             const bool enableCompression,
+                             const bool saveShadingMap,
+                             const DngLutProfileConfig& lutConfig,
+                             const int fd)
+        {
+            #if defined(__APPLE__) || defined(__ANDROID__) || defined(__linux__)
+                dng_fd_stream stream(fd, true);
+                WriteDngInternal(rawImage, cameraMetadata, imageMetadata, orientation, enableCompression, saveShadingMap, &lutConfig, stream);
+                stream.Flush();
+            #endif
         }
 
         void WriteDng(const cv::Mat& rawImage,
