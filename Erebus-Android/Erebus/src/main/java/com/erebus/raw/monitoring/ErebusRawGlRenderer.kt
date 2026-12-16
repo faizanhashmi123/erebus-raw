@@ -108,6 +108,7 @@ data class GlMonitoringConfig(
     val focusPivotY: Float = 0.5f,
     val displayRotationDeg: Int = 90,
     val isFakeCamera: Boolean = true,
+    val isFrontCamera: Boolean = false,
     val cropPreset: CropPreset = CropPreset.FULL,
     val cropNormRect: NormRectF = NormRectF(0f, 0f, 1f, 1f),
     val burnCropIntoExport: Boolean = false,
@@ -825,10 +826,18 @@ void main() {
         lutDirty.set(true)
     }
 
-    fun computeEffectiveRotationDeg(isFakeCamera: Boolean, displayRotationDeg: Int): Int {
+    fun computeEffectiveRotationDeg(
+        isFakeCamera: Boolean,
+        displayRotationDeg: Int,
+        isFrontCamera: Boolean = false
+    ): Int {
         if (isFakeCamera) return 0
         val sensorRot = if (externalOesActive) externalOesSensorOrientDeg else frameInts[5]
-        return ((sensorRot - displayRotationDeg) % 360 + 360) % 360
+        return if (isFrontCamera) {
+            ((sensorRot + displayRotationDeg) % 360 + 360) % 360
+        } else {
+            ((sensorRot - displayRotationDeg) % 360 + 360) % 360
+        }
     }
 
     fun attachEncoderSink(sink: EncoderSurfaceSink, glView: GLSurfaceView?) {
@@ -942,7 +951,7 @@ void main() {
         }
 
         val cfg = configRef.get()
-        val effectiveRot = computeEffectiveRotationDeg(cfg.isFakeCamera, cfg.displayRotationDeg)
+        val effectiveRot = computeEffectiveRotationDeg(cfg.isFakeCamera, cfg.displayRotationDeg, cfg.isFrontCamera)
 
         GLES30.glUseProgram(activeProgram)
         bindCommonUniforms(activeUniforms, cfg, effectiveRot, useOes)

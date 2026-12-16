@@ -200,7 +200,79 @@ namespace motioncam {
             return gPlane;
         }
 
-        // Single-threaded tile shift estimation so multiple frames can run cleanly in parallel across frames!
+        // Smooth O(W*H) separable box filter on a single-channel float plane using partial prefix sums.
+        void boxFilterFloat2D(
+                const std::vector<float>& src,
+                int w,
+                int h,
+                int radius,
+                std::vector<float>& dst)
+        {
+            dst.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
+            if (w <= 0 || h <= 0) return;
+            const int r = std::max(1, radius);
+            std::vector<float> tmp(static_cast<size_t>(w) * static_cast<size_t>(h), 0.0f);
+            std::vector<double> line(static_cast<size_t>(std::max(w, h)) + 1u, 0.0);
+
+            // Horizontal pass
+            for (int y = 0; y < h; ++y) {
+                const float* s = src.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                float* d = tmp.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                line[0] = 0.0;
+                for (int x = 0; x < w; ++x) line[x + 1] = line[x] + static_cast<double>(s[x]);
+                for (int x = 0; x < w; ++x) {
+                    const int x0 = std::max(0, x - r);
+                    const int x1 = std::min(w - 1, x + r);
+                    d[x] = static_cast<float>((line[x1 + 1] - line[x0]) / static_cast<double>(x1 - x0 + 1));
+                }
+            }
+            // Vertical pass
+            for (int x = 0; x < w; ++x) {
+                line[0] = 0.0;
+                for (int y = 0; y < h; ++y) {
+                    line[y + 1] = line[y] + static_cast<double>(tmp[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)]);
+                }
+                for (int y = 0; y < h; ++y) {
+                    const int y0 = std::max(0, y - r);
+                    const int y1 = std::min(h - 1, y + r);
+                    dst[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+                        static_cast<float>((line[y1 + 1] - line[y0]) / static_cast<double>(y1 - y0 + 1));
+                }
+            }
+        }
+
+        // Fast Guided Filter coefficients (meanA, meanB) computed at low resolution for zero-halo HDR local tone mapping.
+        struct GuidedLogMap {
+            int gw = 0;
+            int gh = 0;
+            std::vector<float> meanA;
+            std::vector<float> meanB;
+            float whiteRef = 4.0f;
+            bool valid = false;
+
+            inline void evalBaseLog(float oxNorm, float oyNorm, float guideLog, float& outBaseLog) const {
+                const float fx = clampf(oxNorm * static_cast<float>(gw) - 0.5f, 0.0f, static_cast<float>(gw - 1));
+                const float fy = clampf(oyNorm * static_cast<float>(gh) - 0.5f, 0.0f, static_cast<float>(gh - 1));
+                const int x0 = static_cast<int>(fx);
+                const int y0 = static_cast<int>(fy);
+                const int x1 = std::min(gw - 1, x0 + 1);
+                const int y1 = std::min(gh - 1, y0 + 1);
+                const float wx = fx - static_cast<float>(x0);
+                const float wy = fy - static_cast<float>(y0);
+                const float w00 = (1.0f - wy) * (1.0f - wx);
+                const float w10 = (1.0f - wy) * wx;
+                const float w01 = wy * (1.0f - wx);
+                const float w11 = wy * wx;
+                const size_t i00 = static_cast<size_t>(y0) * static_cast<size_t>(gw) + static_cast<size_t>(x0);
+                const size_t i10 = static_cast<size_t>(y0) * static_cast<size_t>(gw) + static_cast<size_t>(x1);
+                const size_t i01 = static_cast<size_t>(y1) * static_cast<size_t>(gw) + static_cast<size_t>(x0);
+                const size_t i11 = static_cast<size_t>(y1) * static_cast<size_t>(gw) + static_cast<size_t>(x1);
+                const float a = meanA[i00] * w00 + meanA[i10] * w10 + meanA[i01] * w01 + meanA[i11] * w11;
+                const float b = meanB[i00] * w00 + meanB[i10] * w10 + meanB[i01] * w01 + meanB[i11] * w11;
+                outBaseLog = a * guideLog + b;
+            }
+        };
+
         void estimateTileShiftsSerial(
                 const float* refG,
                 const float* cmpG,
@@ -734,7 +806,7 @@ namespace motioncam {
         const auto tAfterAlign = std::chrono::steady_clock::now();
         out.alignMs = std::chrono::duration<double, std::milli>(tAfterAlign - tStart).count();
 
-        // 3A. 1x Native Bayer Merge (12 MP+): CFA-phase-preserving shifts (multiples of 2 px), parallelized across bands
+        // 3A. 1x Native Bayer Merge (12 MP+): smooth bilinear confidence feathering + CFA-phase-preserving 2-px shifts (zero tile seams!)
         if (cfg.scaleFactor <= 1 && !cfg.hdrBracket) {
             out.isLinearRgb = false;
             out.usedSubpixelRes = false;
@@ -753,7 +825,6 @@ namespace motioncam {
 
             for (int yBase = 0; yBase < rawH; yBase += bandH) {
                 const int rows = std::min(bandH, rawH - yBase);
-                // Seed with reference frame
                 for (int y = 0; y < rows; ++y) {
                     const uint16_t* src = refFullVec.data() + static_cast<size_t>(yBase + y) * rawW;
                     float* dstSum = sumBand.data() + static_cast<size_t>(y) * rawW;
@@ -773,34 +844,73 @@ namespace motioncam {
                     std::vector<uint16_t> cmpRows;
                     if (!unpackRowsToU16(*frames[f], srcY0, srcY1 - srcY0, cmpRows)) continue;
 
+                    std::vector<float> effTileDx(numTiles);
+                    std::vector<float> effTileDy(numTiles);
+                    std::vector<float> effTileConf(numTiles);
+                    for (size_t tIdx = 0; tIdx < numTiles; ++tIdx) {
+                        const float err = shifts[f].err[tIdx];
+                        if (err > cfg.motionRejectThresh) {
+                            effTileDx[tIdx] = shifts[f].medDx;
+                            effTileDy[tIdx] = shifts[f].medDy;
+                            effTileConf[tIdx] = 0.0f;
+                        } else {
+                            effTileDx[tIdx] = shifts[f].dx[tIdx];
+                            effTileDy[tIdx] = shifts[f].dy[tIdx];
+                            effTileConf[tIdx] = clampf(1.0f - (err / std::max(1e-4f, cfg.motionRejectThresh)), 0.15f, 1.0f);
+                        }
+                    }
+
                     auto mergeSubRows = [&](int rStart, int rEnd) {
                         double locRej = 0.0, locPairs = 0.0;
+                        const float invTileSz = 1.0f / static_cast<float>(tileSensorSize);
                         for (int y = rStart; y < rEnd; ++y) {
                             const int sy = yBase + y;
-                            const int tr = std::min(gridRows - 1, sy / tileSensorSize);
+                            const float fyCoord = static_cast<float>(sy) * invTileSz - 0.5f;
+                            const int tr0 = std::max(0, std::min(gridRows - 1, static_cast<int>(std::floor(fyCoord))));
+                            const int tr1 = std::min(gridRows - 1, tr0 + 1);
+                            const float wy1 = clampf(fyCoord - static_cast<float>(tr0), 0.0f, 1.0f);
+                            const float wy0 = 1.0f - wy1;
+
+                            const int trCount = std::min(gridRows - 1, sy / tileSensorSize);
+                            for (int tc = 0; tc < gridCols; ++tc) {
+                                locPairs += 1.0;
+                                if (shifts[f].err[static_cast<size_t>(trCount) * gridCols + tc] > cfg.motionRejectThresh) {
+                                    locRej += 1.0;
+                                }
+                            }
+
                             float* dstSum = sumBand.data() + static_cast<size_t>(y) * rawW;
                             float* dstW = wBand.data() + static_cast<size_t>(y) * rawW;
-                            for (int tc = 0; tc < gridCols; ++tc) {
-                                const size_t tIdx = static_cast<size_t>(tr) * gridCols + tc;
-                                const int x0 = tc * tileSensorSize;
-                                const int x1 = std::min(rawW, x0 + tileSensorSize);
-                                locPairs += 1.0;
-                                if (shifts[f].err[tIdx] > cfg.motionRejectThresh) {
-                                    locRej += 1.0;
-                                    continue;
-                                }
-                                const int shiftX = (static_cast<int>(std::llround(shifts[f].dx[tIdx] * 0.5f))) * 2;
-                                const int shiftY = (static_cast<int>(std::llround(shifts[f].dy[tIdx] * 0.5f))) * 2;
+                            for (int x = 0; x < rawW; ++x) {
+                                const float fxCoord = static_cast<float>(x) * invTileSz - 0.5f;
+                                const int tc0 = std::max(0, std::min(gridCols - 1, static_cast<int>(std::floor(fxCoord))));
+                                const int tc1 = std::min(gridCols - 1, tc0 + 1);
+                                const float wx1 = clampf(fxCoord - static_cast<float>(tc0), 0.0f, 1.0f);
+                                const float wx0 = 1.0f - wx1;
+
+                                const size_t i00 = static_cast<size_t>(tr0) * gridCols + tc0;
+                                const size_t i10 = static_cast<size_t>(tr0) * gridCols + tc1;
+                                const size_t i01 = static_cast<size_t>(tr1) * gridCols + tc0;
+                                const size_t i11 = static_cast<size_t>(tr1) * gridCols + tc1;
+                                const float w00 = wy0 * wx0, w10 = wy0 * wx1, w01 = wy1 * wx0, w11 = wy1 * wx1;
+
+                                const float tileConf = effTileConf[i00] * w00 + effTileConf[i10] * w10 +
+                                                       effTileConf[i01] * w01 + effTileConf[i11] * w11;
+                                if (tileConf <= 1e-4f) continue;
+
+                                const float dx = effTileDx[i00] * w00 + effTileDx[i10] * w10 +
+                                                 effTileDx[i01] * w01 + effTileDx[i11] * w11;
+                                const float dy = effTileDy[i00] * w00 + effTileDy[i10] * w10 +
+                                                 effTileDy[i01] * w01 + effTileDy[i11] * w11;
+
+                                const int shiftX = (static_cast<int>(std::llround(dx * 0.5f))) * 2;
+                                const int shiftY = (static_cast<int>(std::llround(dy * 0.5f))) * 2;
                                 const int srcY = sy + shiftY;
-                                if (srcY < srcY0 || srcY >= srcY1) continue;
-                                const uint16_t* cmpRow = cmpRows.data() + static_cast<size_t>(srcY - srcY0) * rawW;
-                                const float tileW = std::max(0.15f, 1.0f - (shifts[f].err[tIdx] / std::max(1e-4f, cfg.motionRejectThresh)));
-                                for (int x = x0; x < x1; ++x) {
-                                    const int sx = x + shiftX;
-                                    if (sx >= 0 && sx < rawW) {
-                                        dstSum[x] += tileW * static_cast<float>(cmpRow[sx]);
-                                        dstW[x] += tileW;
-                                    }
+                                const int sx = x + shiftX;
+                                if (srcY >= srcY0 && srcY < srcY1 && sx >= 0 && sx < rawW) {
+                                    const uint16_t* cmpRow = cmpRows.data() + static_cast<size_t>(srcY - srcY0) * rawW;
+                                    dstSum[x] += tileConf * static_cast<float>(cmpRow[sx]);
+                                    dstW[x] += tileConf;
                                 }
                             }
                         }
@@ -938,6 +1048,148 @@ namespace motioncam {
         float maxFrameEvGain = 1.0f;
         for (float eg : frameEvGain) maxFrameEvGain = std::max(maxFrameEvGain, eg);
 
+        // Compute coarse edge-preserving HDR log-illumination guided map (~384px wide) before banded merge
+        // so dark backlit faces receive local shadow lift while bright lights remain controlled with zero halos.
+        GuidedLogMap guideMap;
+        if (cfg.hdrBracket) {
+            const int subStride = std::max(2, (std::max(rawW, rawH) / 384) & ~1);
+            const int gw = std::max(16, (rawW - 2) / subStride);
+            const int gh = std::max(16, (rawH - 2) / subStride);
+            const size_t nPix = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+            std::vector<float> accR(nPix, 0.0f), accG(nPix, 0.0f), accB(nPix, 0.0f), accW(nPix, 0.0f);
+
+            const int p00 = cfaAtPhase(cfa, 0, 0);
+            const int p10 = cfaAtPhase(cfa, 1, 0);
+            const int p01 = cfaAtPhase(cfa, 0, 1);
+            const int p11 = cfaAtPhase(cfa, 1, 1);
+
+            for (int f = 0; f < numFrames; ++f) {
+                if (!frames[f] || shifts[f].dx.size() != numTiles) continue;
+                const bool isRef = (f == refIdx);
+                const float fEvGain = frameEvGain[static_cast<size_t>(f)];
+                const bool isDarkest = (fEvGain >= maxFrameEvGain * 0.82f);
+                const float shadowPref = clampf(1.0f / std::max(0.35f, fEvGain), 0.40f, 3.0f);
+                const int sdx = isRef ? 0 : (static_cast<int>(std::llround(shifts[f].medDx * 0.5f)) * 2);
+                const int sdy = isRef ? 0 : (static_cast<int>(std::llround(shifts[f].medDy * 0.5f)) * 2);
+
+                std::vector<uint16_t> cmpAll;
+                const uint16_t* srcFullU16 = nullptr;
+                std::vector<uint16_t> pairRows;
+                if (!isRef) {
+                    if (!unpackRowsToU16(*frames[f], 0, rawH, cmpAll)) continue;
+                    srcFullU16 = cmpAll.data();
+                }
+
+                for (int gy = 0; gy < gh; ++gy) {
+                    const int syRef = std::min(rawH - 2, (gy * subStride) & ~1);
+                    const int sySrc = syRef + sdy;
+                    if (sySrc < 0 || sySrc >= rawH - 1) continue;
+                    const float* nRow0 = isRef ? (refNorm.data() + static_cast<size_t>(syRef) * rawW) : nullptr;
+                    const float* nRow1 = isRef ? (refNorm.data() + static_cast<size_t>(syRef + 1) * rawW) : nullptr;
+                    const uint16_t* uRow0 = srcFullU16 ? (srcFullU16 + static_cast<size_t>(sySrc) * rawW) : nullptr;
+                    const uint16_t* uRow1 = srcFullU16 ? (srcFullU16 + static_cast<size_t>(sySrc + 1) * rawW) : nullptr;
+
+                    for (int gx = 0; gx < gw; ++gx) {
+                        const int sxRef = std::min(rawW - 2, (gx * subStride) & ~1);
+                        const int sxSrc = sxRef + sdx;
+                        if (sxSrc < 0 || sxSrc >= rawW - 1) continue;
+
+                        float q4[4];
+                        if (isRef) {
+                            q4[0] = nRow0[sxRef];
+                            q4[1] = nRow0[sxRef + 1];
+                            q4[2] = nRow1[sxRef];
+                            q4[3] = nRow1[sxRef + 1];
+                        } else {
+                            q4[0] = clampf((static_cast<float>(uRow0[sxSrc]) - bl[0]) * invDen[0], 0.0f, 1.0f);
+                            q4[1] = clampf((static_cast<float>(uRow0[sxSrc + 1]) - bl[1]) * invDen[1], 0.0f, 1.0f);
+                            q4[2] = clampf((static_cast<float>(uRow1[sxSrc]) - bl[2]) * invDen[2], 0.0f, 1.0f);
+                            q4[3] = clampf((static_cast<float>(uRow1[sxSrc + 1]) - bl[3]) * invDen[3], 0.0f, 1.0f);
+                        }
+                        const float qMax = std::max(std::max(q4[0], q4[1]), std::max(q4[2], q4[3]));
+                        float expW = 1.0f;
+                        if (!isDarkest) {
+                            if (qMax >= 0.94f) continue;
+                            const float u = clampf((qMax - 0.76f) / 0.18f, 0.0f, 1.0f);
+                            expW = shadowPref * (1.0f - (u * u * (3.0f - 2.0f * u)));
+                        } else {
+                            expW = std::max(0.45f, shadowPref);
+                        }
+                        if (expW <= 1e-4f) continue;
+
+                        float cRgb[3] = { 0.0f, 0.0f, 0.0f };
+                        float cCnt[3] = { 0.0f, 0.0f, 0.0f };
+                        const int phases[4] = { p00, p10, p01, p11 };
+                        for (int k = 0; k < 4; ++k) {
+                            cRgb[phases[k]] += q4[k] * fEvGain;
+                            cCnt[phases[k]] += 1.0f;
+                        }
+                        const size_t oi = static_cast<size_t>(gy) * static_cast<size_t>(gw) + static_cast<size_t>(gx);
+                        accR[oi] += expW * (cRgb[0] / std::max(1.0f, cCnt[0]));
+                        accG[oi] += expW * (cRgb[1] / std::max(1.0f, cCnt[1]));
+                        accB[oi] += expW * (cRgb[2] / std::max(1.0f, cCnt[2]));
+                        accW[oi] += expW;
+                    }
+                }
+            }
+
+            std::vector<float> logY(nPix, 0.0f), logSq(nPix, 0.0f);
+            for (int gy = 0; gy < gh; ++gy) {
+                const int syRef = std::min(rawH - 2, (gy * subStride) & ~1);
+                const float* nRow0 = refNorm.data() + static_cast<size_t>(syRef) * rawW;
+                const float* nRow1 = refNorm.data() + static_cast<size_t>(syRef + 1) * rawW;
+                for (int gx = 0; gx < gw; ++gx) {
+                    const size_t i = static_cast<size_t>(gy) * static_cast<size_t>(gw) + static_cast<size_t>(gx);
+                    float sr, sg, sb;
+                    if (accW[i] > 1e-4f) {
+                        const float invW = 1.0f / accW[i];
+                        sr = accR[i] * invW;
+                        sg = accG[i] * invW;
+                        sb = accB[i] * invW;
+                    } else {
+                        const int sxRef = std::min(rawW - 2, (gx * subStride) & ~1);
+                        const float gRef = frameEvGain[static_cast<size_t>(refIdx)];
+                        float cRgb[3] = { 0.0f, 0.0f, 0.0f }, cCnt[3] = { 0.0f, 0.0f, 0.0f };
+                        cRgb[p00] += nRow0[sxRef] * gRef;     cCnt[p00] += 1.0f;
+                        cRgb[p10] += nRow0[sxRef + 1] * gRef; cCnt[p10] += 1.0f;
+                        cRgb[p01] += nRow1[sxRef] * gRef;     cCnt[p01] += 1.0f;
+                        cRgb[p11] += nRow1[sxRef + 1] * gRef; cCnt[p11] += 1.0f;
+                        sr = cRgb[0] / std::max(1.0f, cCnt[0]);
+                        sg = cRgb[1] / std::max(1.0f, cCnt[1]);
+                        sb = cRgb[2] / std::max(1.0f, cCnt[2]);
+                    }
+                    sr = std::min(sr, cap0 * maxFrameEvGain);
+                    sg = std::min(sg, cap1 * maxFrameEvGain);
+                    sb = std::min(sb, cap2 * maxFrameEvGain);
+                    const float lr = std::max(0.0f, m00 * sr + m01 * sg + m02 * sb);
+                    const float lg = std::max(0.0f, m10 * sr + m11 * sg + m12 * sb);
+                    const float lb = std::max(0.0f, m20 * sr + m21 * sg + m22 * sb);
+                    const float lum = std::max(1e-4f, 0.2126f * lr + 0.7152f * lg + 0.0722f * lb);
+                    const float lv = std::log(lum + 1e-4f);
+                    logY[i] = lv;
+                    logSq[i] = lv * lv;
+                }
+            }
+
+            const int gRadius = std::max(6, std::min(gw, gh) / 14);
+            constexpr float gEps = 0.28f;
+            std::vector<float> meanI, meanII, aMap(nPix), bMap(nPix);
+            boxFilterFloat2D(logY, gw, gh, gRadius, meanI);
+            boxFilterFloat2D(logSq, gw, gh, gRadius, meanII);
+            for (size_t i = 0; i < nPix; ++i) {
+                const float var = std::max(0.0f, meanII[i] - meanI[i] * meanI[i]);
+                const float a = var / (var + gEps);
+                aMap[i] = a;
+                bMap[i] = meanI[i] - a * meanI[i];
+            }
+            guideMap.gw = gw;
+            guideMap.gh = gh;
+            guideMap.whiteRef = std::max(4.0f, maxFrameEvGain * 1.15f);
+            boxFilterFloat2D(aMap, gw, gh, gRadius, guideMap.meanA);
+            boxFilterFloat2D(bMap, gw, gh, gRadius, guideMap.meanB);
+            guideMap.valid = true;
+        }
+
         std::vector<uint16_t> tmpBandU16;
         for (int oyBase = 0; oyBase < outH; oyBase += outBandH) {
             const int bandRows = std::min(outBandH, outH - oyBase);
@@ -964,7 +1216,7 @@ namespace motioncam {
                         if (err > effMotionThresh) {
                             effTileDx[tIdx] = shifts[fIdx].medDx;
                             effTileDy[tIdx] = shifts[fIdx].medDy;
-                            effTileConf[tIdx] = cfg.hdrBracket ? 0.30f : 0.0f;
+                            effTileConf[tIdx] = 0.0f;
                         } else {
                             effTileDx[tIdx] = shifts[fIdx].dx[tIdx];
                             effTileDy[tIdx] = shifts[fIdx].dy[tIdx];
@@ -1152,17 +1404,36 @@ namespace motioncam {
                         float linG = std::max(0.0f, m10 * sr + m11 * sg + m12 * sb);
                         float linB = std::max(0.0f, m20 * sr + m21 * sg + m22 * sb);
                         if (cfg.hdrBracket) {
-                            // Lift dark faces/shadows naturally while compressing recovered +2 EV highlights via extended Reinhard.
-                            constexpr float kGain = 2.5f;
-                            constexpr float kWhite = kGain * 4.0f;
-                            const float m = std::max(linR, std::max(linG, linB));
-                            if (m > 1e-6f) {
-                                const float x = m * kGain;
-                                const float y = std::min(1.0f, x * (1.0f + x / (kWhite * kWhite)) / (1.0f + x));
-                                const float k = y / m;
+                            const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
+                            if (lum > 1e-6f) {
+                                const float guideLog = std::log(lum + 1e-4f);
+                                float baseLog = guideLog;
+                                if (guideMap.valid) {
+                                    guideMap.evalBaseLog(
+                                        (static_cast<float>(ox) + 0.5f) / static_cast<float>(outW),
+                                        (static_cast<float>(oy) + 0.5f) / static_cast<float>(outH),
+                                        guideLog,
+                                        baseLog);
+                                }
+                                const float detailLog = clampf(guideLog - baseLog, -0.65f, 0.65f);
+                                const float yBase = std::max(1e-5f, std::exp(baseLog) - 1e-4f);
+                                const float baseBoost = 1.0f + 6.0f / std::pow(1.0f + yBase / 0.085f, 1.45f);
+                                const float yLift = yBase * baseBoost;
+                                const float w2 = guideMap.whiteRef * guideMap.whiteRef;
+                                const float yBaseOut = std::min(0.985f, (yLift * (1.0f + yLift / w2)) / (1.0f + yLift));
+                                const float yOut = std::min(1.0f, yBaseOut * std::exp(detailLog * 1.08f));
+                                const float k = clampf(yOut / lum, 0.04f, 8.5f);
                                 linR *= k;
                                 linG *= k;
                                 linB *= k;
+                                const float maxC = std::max(linR, std::max(linG, linB));
+                                if (maxC > 0.98f) {
+                                    const float cRatio = 0.98f + 0.02f * ((maxC - 0.98f) / (1.0f + (maxC - 0.98f)));
+                                    const float s = cRatio / maxC;
+                                    linR *= s;
+                                    linG *= s;
+                                    linB *= s;
+                                }
                             }
                         }
                         if (std::abs(cfg.colorShadow) > 1e-4f) {

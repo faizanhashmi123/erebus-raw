@@ -122,6 +122,7 @@ import com.erebus.raw.cinema.MenuRowItem
 import com.erebus.raw.cinema.MenuTab
 import com.erebus.raw.cinema.ParameterTile
 import com.erebus.raw.cinema.PhotoFilterCatalog
+import com.erebus.raw.cinema.CameraOrientationMath
 import com.erebus.raw.cinema.PhotoFilterSpec
 import com.erebus.raw.cinema.PhotoMergeFrames
 import com.erebus.raw.cinema.PhotoOutputFormat
@@ -828,7 +829,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             wbKelvin = savedKelvin,
             tint = savedTint,
             orientationLocked = orientLocked,
-            orientationLabel = if (orientLocked) currentScreenOrientation().name else "AUTO",
+            orientationLabel = if (orientLocked) currentDisplayOrientationLabel() else "AUTO",
             photoBurstCount = savedBurst,
             photoTimerSec = savedTimer,
             photoOutputFormat = savedPhotoFmt,
@@ -3388,11 +3389,23 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    private fun isFrontCameraActive(state: CinemaUiState = uiState): Boolean {
+        if (state.useFakeCamera) return false
+        val camCap = capabilityReport?.cameras?.firstOrNull { it.cameraId == state.cameraId }
+        return camCap?.lensFacing == "FRONT"
+    }
+
     private fun currentEffectiveRotationDeg(state: CinemaUiState = uiState): Int {
         if (state.useFakeCamera) return 0
         val camCap = capabilityReport?.cameras?.firstOrNull { it.cameraId == state.cameraId }
         val sensorRot = camCap?.sensorOrientationDeg ?: 90
-        return ((sensorRot - currentDisplayRotationDegrees()) % 360 + 360) % 360
+        val isFront = camCap?.lensFacing == "FRONT"
+        return CameraOrientationMath.computeClockwiseOutputDegrees(
+            sensorOrientationDeg = sensorRot,
+            displayRotationDeg = currentDisplayRotationDegrees(),
+            isFrontCamera = isFront,
+            isFakeCamera = false
+        )
     }
 
     private fun activeSensorCropRect(state: CinemaUiState = uiState): CropRectPx {
@@ -3563,20 +3576,35 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
-    private fun currentScreenOrientation(): NativeCameraBuffer.ScreenOrientation =
+    private fun currentDisplayOrientationLabel(): String =
         when (currentDisplayRotationDegrees()) {
-            90 -> NativeCameraBuffer.ScreenOrientation.LANDSCAPE
-            180 -> NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT
-            270 -> NativeCameraBuffer.ScreenOrientation.REVERSE_LANDSCAPE
-            else -> NativeCameraBuffer.ScreenOrientation.PORTRAIT
+            90 -> "LANDSCAPE"
+            180 -> "REVERSE_PORTRAIT"
+            270 -> "REVERSE_LANDSCAPE"
+            else -> "PORTRAIT"
         }
+
+    private fun currentCameraOutputClockwiseDegrees(state: CinemaUiState = uiState): Int {
+        val camCap = capabilityReport?.cameras?.firstOrNull { it.cameraId == state.cameraId }
+        val sensorRot = camCap?.sensorOrientationDeg ?: 90
+        val isFront = camCap?.lensFacing == "FRONT"
+        return CameraOrientationMath.computeClockwiseOutputDegrees(
+            sensorOrientationDeg = sensorRot,
+            displayRotationDeg = currentDisplayRotationDegrees(),
+            isFrontCamera = isFront,
+            isFakeCamera = state.useFakeCamera
+        )
+    }
+
+    private fun currentScreenOrientation(): NativeCameraBuffer.ScreenOrientation =
+        CameraOrientationMath.toScreenOrientation(currentCameraOutputClockwiseDegrees())
 
     private fun syncOrientationToCamera() {
         val screenOrient = currentScreenOrientation()
         lastDisplayRotationDeg = currentDisplayRotationDegrees()
         runCatching { nativeCamera?.updateOrientation(screenOrient) }
         if (!uiState.orientationLocked) {
-            uiState = uiState.copy(orientationLabel = screenOrient.name)
+            uiState = uiState.copy(orientationLabel = currentDisplayOrientationLabel())
         }
         pushGlMonitoringState()
     }
@@ -3591,7 +3619,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
                 else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
-            val label = currentScreenOrientation().name
+            val label = currentDisplayOrientationLabel()
             requestedOrientation = lockedActivityOrient
             prefs.edit()
                 .putBoolean(KEY_ORIENTATION_LOCKED, true)
@@ -3925,6 +3953,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 focusPivotY = focusNormY,
                 displayRotationDeg = currentDisplayRotationDegrees(),
                 isFakeCamera = uiState.useFakeCamera,
+                isFrontCamera = isFrontCameraActive(),
                 cropPreset = uiState.cropPreset,
                 cropNormRect = cropNorm,
                 burnCropIntoExport = uiState.burnCropIntoExport,
@@ -5037,6 +5066,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                     PhotoMediaStoreHelper.photoFilename(baseName, shotIdx, burstCount)
                 }
                 val jpgFilename = PhotoMediaStoreHelper.photoJpegFilename(dngFilename)
+                // JPEGs from native capture are already physically rotated upright (EXIF-free),
+                // so MediaStore ORIENTATION must stay 0 while DNG uses EXIF Orientation = orientDeg.
                 val orientDeg = when (screenOrient) {
                     NativeCameraBuffer.ScreenOrientation.PORTRAIT -> 90
                     NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT -> 270
@@ -5047,7 +5078,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     PhotoMediaStoreHelper.createPendingDng(this, dngFilename, orientDeg)
                 } else null
                 val pendingJpg = if (outFormat.savesJpeg) {
-                    PhotoMediaStoreHelper.createPendingJpeg(this, jpgFilename, orientDeg)
+                    PhotoMediaStoreHelper.createPendingJpeg(this, jpgFilename, 0)
                 } else null
                 if ((outFormat.savesDng && pendingDng == null) || (outFormat.savesJpeg && pendingJpg == null)) {
                     pendingDng?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
@@ -5192,7 +5223,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     cam.setAWBLock(true)
                 }
             }
-            Thread.sleep(130L)
+            Thread.sleep(85L)
 
             val timeoutMs = maxOf(5000, targetFrames * 110 + 3000)
             val hdrBracket = uiState.photoHdrBracketEnabled
@@ -5206,16 +5237,22 @@ class CinemaCameraActivity : AppCompatActivity(),
                     }
                 }.getOrDefault(0L)
             } else {
-                // 3-tier exposure bracket (-2 EV highlights, 0 EV base, +2 EV shadows)
+                // 3-tier exposure bracket (-3 EV highlights, 0 EV base, +2.5 EV shadows)
                 val darkCount = (targetFrames / 4).coerceAtLeast(2)
                 val brightCount = (targetFrames / 4).coerceAtLeast(2)
                 val baseCount = (targetFrames - darkCount - brightCount).coerceAtLeast(2)
                 val anchorExp = if (hasMeteredStats) lockedExp else 20_000_000L.coerceIn(minExp, maxExp)
                 val anchorIso = if (hasMeteredStats) lockedIso else 400.coerceIn(minIso, maxIso)
-                val darkExp = (anchorExp / 4L).coerceAtLeast(minExp)
-                val darkIso = if (anchorExp / 4L < minExp) (anchorIso / 2).coerceIn(minIso, maxIso) else anchorIso
-                val brightExp = (anchorExp * 4L).coerceAtMost(maxOf(anchorExp, 33_333_333L)).coerceAtMost(maxExp)
-                val brightIso = (anchorIso * (anchorExp * 4.0 / brightExp.coerceAtLeast(1L))).toInt().coerceIn(minIso, maxIso)
+                val anchorProd = anchorExp.toDouble() * anchorIso.toDouble()
+                val targetDarkProd = anchorProd / 8.0
+                val darkExp = (targetDarkProd / anchorIso.toDouble()).toLong().coerceIn(minExp, anchorExp)
+                val darkIso = kotlin.math.round(targetDarkProd / darkExp.coerceAtLeast(1L).toDouble())
+                    .toInt().coerceIn(minIso, anchorIso)
+                val targetBrightProd = anchorProd * 5.6
+                val brightExpCap = maxOf(anchorExp, 45_000_000L).coerceAtMost(maxExp)
+                val brightExp = (anchorExp * 5L).coerceAtMost(brightExpCap).coerceAtLeast(minExp)
+                val brightIso = kotlin.math.round(targetBrightProd / brightExp.coerceAtLeast(1L).toDouble())
+                    .toInt().coerceIn(minIso, maxIso)
                 val tiers = listOf(
                     Triple(darkCount, darkExp, darkIso),
                     Triple(baseCount, anchorExp, anchorIso),
@@ -5230,7 +5267,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                     } else {
                         hardwareCameraController?.updateControls(tierCtrl)
                     }
-                    Thread.sleep(180L)
+                    val settleMs = maxOf(95L, (tExp / 1_000_000L) * 2L + 35L).coerceAtMost(150L)
+                    Thread.sleep(settleMs)
                     val h = runCatching {
                         cam.captureBurstSnapshot(tCount, maxOf(3500, tCount * 160 + 2000)) { c, _ ->
                             postToMainIfAlive {

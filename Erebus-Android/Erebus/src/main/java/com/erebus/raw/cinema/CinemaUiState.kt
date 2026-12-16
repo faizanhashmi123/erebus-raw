@@ -246,6 +246,42 @@ enum class RawQualityTier(val label: String, val detail: String, val losslessCom
 }
 
 /**
+ * Pure camera-aware rotation helper aligning Camera2 sensor orientation and display rotation
+ * across both Rear (sensor - display) and Front (sensor + display) lenses.
+ */
+object CameraOrientationMath {
+    fun computeClockwiseOutputDegrees(
+        sensorOrientationDeg: Int,
+        displayRotationDeg: Int,
+        isFrontCamera: Boolean,
+        isFakeCamera: Boolean
+    ): Int {
+        val normDisp = ((displayRotationDeg % 360) + 360) % 360
+        if (isFakeCamera) {
+            return when (normDisp) {
+                90 -> 0
+                180 -> 270
+                270 -> 180
+                else -> 90
+            }
+        }
+        return if (isFrontCamera) {
+            ((sensorOrientationDeg + normDisp) % 360 + 360) % 360
+        } else {
+            ((sensorOrientationDeg - normDisp) % 360 + 360) % 360
+        }
+    }
+
+    fun toScreenOrientation(cwOutputDegrees: Int): com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation =
+        when (((cwOutputDegrees % 360) + 360) % 360) {
+            0 -> com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.LANDSCAPE
+            180 -> com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.REVERSE_LANDSCAPE
+            270 -> com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT
+            else -> com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.PORTRAIT
+        }
+}
+
+/**
  * Dynamically resolves valid frame rates, codecs, and RAW quality tiers from the active
  * (camera, capture mode, resolution, bit depth, codec) capability matrix at runtime.
  */

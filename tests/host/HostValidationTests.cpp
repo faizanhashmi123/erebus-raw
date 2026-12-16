@@ -1291,11 +1291,10 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
             for (int x = 0; x < w; ++x) {
                 const float fx = (static_cast<float>(x) + dx) / static_cast<float>(w);
                 const float fy = (static_cast<float>(y) + dy) / static_cast<float>(h);
-                // Bright window highlight (0.95 linear at 0 EV -> clips 0 EV & +2 EV, only clean in -2 EV!)
-                // + smooth shadow gradient on left
-                float sceneLin = 0.04f + 0.35f * fx;
+                // Backlit face (0.025 linear at 0 EV) + room wall (0.25..0.38) + bright ceiling bulb (4.5 linear -> only unclipped in -3 EV!)
+                float sceneLin = 0.025f + 0.35f * fx;
                 if (fx > 0.55f && fx < 0.85f && fy > 0.25f && fy < 0.75f) {
-                    sceneLin = 0.75f + 0.65f * ((fx - 0.55f) / 0.30f);
+                    sceneLin = 1.1f + 3.5f * ((fx - 0.55f) / 0.30f);
                 }
                 const float exposed = static_cast<float>(sceneLin * gainScale);
                 const int code = std::max(64, std::min(1023, static_cast<int>(std::lround(64.0f + exposed * 959.0f))));
@@ -1334,13 +1333,13 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
         return rawBuf;
     };
 
-    // 1. HDR Bracket (4x -2 EV, 4x 0 EV, 4x +2 EV) in 2x (48 MP+ path) -> verify NO zero-holes or tile-boundary seams!
+    // 1. HDR Bracket (4x -3 EV, 4x 0 EV, 4x +2.5 EV) in 2x (48 MP+ path) -> verify NO zero-holes or tile-boundary seams!
     std::vector<std::shared_ptr<motioncam::RawImageBuffer>> hdrBurst;
     const float sx[4] = { 0.0f, 0.5f, 0.1f, 0.7f };
     const float sy[4] = { 0.0f, 0.2f, 0.6f, 0.7f };
-    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(i, -2.0, sx[i], sy[i]));
+    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(i, -3.0, sx[i], sy[i]));
     for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(4 + i, 0.0, sx[i], sy[i]));
-    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(8 + i, +2.0, sx[i], sy[i]));
+    for (int i = 0; i < 4; ++i) hdrBurst.push_back(makeEvRaw10(8 + i, +2.5, sx[i], sy[i]));
 
     motioncam::SuperResMergeConfig hdrCfg;
     hdrCfg.scaleFactor = 2;
@@ -1350,20 +1349,26 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
     EREBUS_REQUIRE(hdrMerged.isLinearRgb);
     EREBUS_REQUIRE(hdrMerged.outWidth == w * 2 && hdrMerged.outHeight == h * 2);
 
-    // Inspect dark face/shadow region (fx in 0.05..0.15) vs highlight billboard (fx in 0.60..0.80):
-    // Reinhard HDR curve lifts dark face (~2x+ vs linear 0.06) while keeping bright billboard unclipped (< 65500) & seam-free.
+    // Inspect backlit dark face (fx in 0.02..0.10 -> 0.025..0.06 linear) vs room wall (fx in 0.35..0.48) vs bright bulb (fx in 0.65..0.82):
+    // Local guided HDR+ tone mapping must lift dark faces well (> 7000) while keeping wall moderate (< 50000) and bright bulb unclipped (< 65500) & seam-free.
     double shadowSum = 0.0;
     size_t shadowCnt = 0;
+    double wallSum = 0.0;
+    size_t wallCnt = 0;
     uint16_t minHighlight = 65535;
     uint16_t maxHighlight = 0;
     double maxTileEdgeJump = 0.0;
     for (int y = hdrMerged.outHeight / 3; y < (2 * hdrMerged.outHeight) / 3; y += 2) {
         const uint16_t* row = hdrMerged.outLinearRgb16.ptr<uint16_t>(y);
-        for (int x = (hdrMerged.outWidth * 5) / 100; x < (hdrMerged.outWidth * 15) / 100; ++x) {
+        for (int x = (hdrMerged.outWidth * 2) / 100; x < (hdrMerged.outWidth * 10) / 100; ++x) {
             shadowSum += static_cast<double>(row[x * 3 + 1]);
             shadowCnt++;
         }
-        for (int x = (hdrMerged.outWidth * 60) / 100; x < (hdrMerged.outWidth * 80) / 100; ++x) {
+        for (int x = (hdrMerged.outWidth * 35) / 100; x < (hdrMerged.outWidth * 48) / 100; ++x) {
+            wallSum += static_cast<double>(row[x * 3 + 1]);
+            wallCnt++;
+        }
+        for (int x = (hdrMerged.outWidth * 65) / 100; x < (hdrMerged.outWidth * 82) / 100; ++x) {
             const uint16_t g = row[x * 3 + 1];
             minHighlight = std::min(minHighlight, g);
             maxHighlight = std::max(maxHighlight, g);
@@ -1375,9 +1380,58 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
         }
     }
     const double meanShadow = (shadowCnt > 0) ? (shadowSum / shadowCnt) : 0.0;
-    EREBUS_REQUIRE(meanShadow > 6000.0);   // lifted well above linear ~0.06 (~3900)
-    EREBUS_REQUIRE(minHighlight > 20000 && maxHighlight < 65500);
+    const double meanWall = (wallCnt > 0) ? (wallSum / wallCnt) : 0.0;
+    EREBUS_REQUIRE(meanShadow > 7000.0);
+    EREBUS_REQUIRE(meanWall < 52000.0);
+    EREBUS_REQUIRE(minHighlight > 25000 && maxHighlight < 65500);
     EREBUS_REQUIRE(maxTileEdgeJump < 0.05);
+
+    // 1b. Verify 1x Native Bayer Merge (12 MP+ non-HDR) across a smooth gradient + motion-ghosted 0 EV burst -> ZERO square tile steps!
+    std::vector<std::shared_ptr<motioncam::RawImageBuffer>> smooth1xBurst;
+    for (int i = 0; i < 6; ++i) {
+        auto b = makeEvRaw10(20 + i, 0.0, sx[i & 3], sy[i & 3]);
+        if (i == 5) {
+            // Inject local moving patch at [104..216] on one frame (crosses tile edges at 128, 160, 192 cleanly)
+            std::vector<uint16_t> tmpU16;
+            motioncam::FakeCameraSource::unpackBayerToU16(*b, tmpU16);
+            for (int y = 104; y < 216; ++y) {
+                for (int x = 104; x < 216; ++x) tmpU16[static_cast<size_t>(y) * w + x] = 920;
+            }
+            const int stride = b->rowStride;
+            uint8_t* dst = b->data->lock(true);
+            for (int y = 104; y < 216; ++y) {
+                uint8_t* row = dst + static_cast<size_t>(y) * stride;
+                const uint16_t* sRow = tmpU16.data() + static_cast<size_t>(y) * w;
+                for (int g = 0; g < w / 4; ++g) {
+                    uint8_t lsb = 0;
+                    for (int p = 0; p < 4; ++p) {
+                        const uint16_t v = sRow[g * 4 + p];
+                        row[g * 5 + p] = static_cast<uint8_t>((v >> 2) & 0xFFu);
+                        lsb |= static_cast<uint8_t>((v & 0x03u) << (p * 2));
+                    }
+                    row[g * 5 + 4] = lsb;
+                }
+            }
+            b->data->unlock();
+        }
+        smooth1xBurst.push_back(std::move(b));
+    }
+    motioncam::SuperResMergeConfig cfg1xSmooth;
+    cfg1xSmooth.scaleFactor = 1;
+    cfg1xSmooth.hdrBracket = false;
+    auto merged1xSmooth = motioncam::SuperResEngine::mergeBurst(smooth1xBurst, camMeta, cfg1xSmooth);
+    EREBUS_REQUIRE(merged1xSmooth.success);
+    EREBUS_REQUIRE(!merged1xSmooth.isLinearRgb);
+    double maxEdgeJump1x = 0.0;
+    for (int y = 80; y < 260; y += 2) {
+        const uint16_t* row = merged1xSmooth.outBayerU16.ptr<uint16_t>(y);
+        for (int x = 32; x < (w * 48) / 100; x += 32) {
+            const double leftG = static_cast<double>(row[x - 2]);
+            const double rightG = static_cast<double>(row[x]);
+            maxEdgeJump1x = std::max(maxEdgeJump1x, std::abs(rightG - leftG) / 1023.0);
+        }
+    }
+    EREBUS_REQUIRE(maxEdgeJump1x < 0.06);
 
     const std::string hdrPath = outDir + "/hdr_bracket_2x.dng";
     motioncam::util::WriteFilteredLinearDng(

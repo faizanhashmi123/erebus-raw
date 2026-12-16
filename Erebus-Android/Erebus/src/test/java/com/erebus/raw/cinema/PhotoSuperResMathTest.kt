@@ -122,4 +122,29 @@ class PhotoSuperResMathTest {
         assertEquals("ON (RAW DNGs)", recRows.first { it.id == "rec_keep_burst" }.value)
         assertFalse(photoBase.antiFlicker50HzEnabled)
     }
+
+    @Test
+    fun cameraOrientationMath_handlesFront270AndRear90AcrossAllDisplayRotations() {
+        // Front camera (270 deg sensor) in Portrait (display=0) must resolve to 270 deg (REVERSE_PORTRAIT)
+        // so DNG/JPEG do not save 180 deg upside down.
+        val frontPortrait = CameraOrientationMath.computeClockwiseOutputDegrees(270, 0, isFrontCamera = true, isFakeCamera = false)
+        assertEquals(270, frontPortrait)
+        assertEquals(com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT, CameraOrientationMath.toScreenOrientation(frontPortrait))
+
+        val frontLand = CameraOrientationMath.computeClockwiseOutputDegrees(270, 90, isFrontCamera = true, isFakeCamera = false)
+        assertEquals(0, frontLand)
+        assertEquals(com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.LANDSCAPE, CameraOrientationMath.toScreenOrientation(frontLand))
+
+        val frontRevLand = CameraOrientationMath.computeClockwiseOutputDegrees(270, 270, isFrontCamera = true, isFakeCamera = false)
+        assertEquals(180, frontRevLand)
+        assertEquals(com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.REVERSE_LANDSCAPE, CameraOrientationMath.toScreenOrientation(frontRevLand))
+
+        val rearPortrait = CameraOrientationMath.computeClockwiseOutputDegrees(90, 0, isFrontCamera = false, isFakeCamera = false)
+        assertEquals(90, rearPortrait)
+        assertEquals(com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.PORTRAIT, CameraOrientationMath.toScreenOrientation(rearPortrait))
+
+        val rearLand = CameraOrientationMath.computeClockwiseOutputDegrees(90, 90, isFrontCamera = false, isFakeCamera = false)
+        assertEquals(0, rearLand)
+        assertEquals(com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.LANDSCAPE, CameraOrientationMath.toScreenOrientation(rearLand))
+    }
 }
