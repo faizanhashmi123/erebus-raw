@@ -1143,22 +1143,27 @@ namespace motioncam {
                         float sg = resolveChan(1);
                         float sb = resolveChan(2);
 
-                        if (!cfg.hdrBracket) {
-                            sr = std::min(sr, cap0);
-                            sg = std::min(sg, cap1);
-                            sb = std::min(sb, cap2);
-                        }
+                        const float hiMax = cfg.hdrBracket ? maxFrameEvGain : 1.0f;
+                        sr = std::min(sr, cap0 * hiMax);
+                        sg = std::min(sg, cap1 * hiMax);
+                        sb = std::min(sb, cap2 * hiMax);
 
                         float linR = std::max(0.0f, m00 * sr + m01 * sg + m02 * sb);
                         float linG = std::max(0.0f, m10 * sr + m11 * sg + m12 * sb);
                         float linB = std::max(0.0f, m20 * sr + m21 * sg + m22 * sb);
                         if (cfg.hdrBracket) {
-                            auto rollHdr = [](float x) -> float {
-                                return (x <= 0.75f) ? x : (0.75f + 0.25f * ((x - 0.75f) / (0.25f + (x - 0.75f))));
-                            };
-                            linR = rollHdr(linR);
-                            linG = rollHdr(linG);
-                            linB = rollHdr(linB);
+                            // Lift dark faces/shadows naturally while compressing recovered +2 EV highlights via extended Reinhard.
+                            constexpr float kGain = 2.5f;
+                            constexpr float kWhite = kGain * 4.0f;
+                            const float m = std::max(linR, std::max(linG, linB));
+                            if (m > 1e-6f) {
+                                const float x = m * kGain;
+                                const float y = std::min(1.0f, x * (1.0f + x / (kWhite * kWhite)) / (1.0f + x));
+                                const float k = y / m;
+                                linR *= k;
+                                linG *= k;
+                                linB *= k;
+                            }
                         }
                         if (std::abs(cfg.colorShadow) > 1e-4f) {
                             const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;

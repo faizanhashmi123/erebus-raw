@@ -1350,14 +1350,23 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
     EREBUS_REQUIRE(hdrMerged.isLinearRgb);
     EREBUS_REQUIRE(hdrMerged.outWidth == w * 2 && hdrMerged.outHeight == h * 2);
 
-    // Inspect highlight box interior vs tile boundary seams: no channel drop/hole (min inside highlight > 0.35 * 65535)
-    // and smooth horizontal step across 32px tile boundaries
+    // Inspect dark face/shadow region (fx in 0.05..0.15) vs highlight billboard (fx in 0.60..0.80):
+    // Reinhard HDR curve lifts dark face (~2x+ vs linear 0.06) while keeping bright billboard unclipped (< 65500) & seam-free.
+    double shadowSum = 0.0;
+    size_t shadowCnt = 0;
     uint16_t minHighlight = 65535;
+    uint16_t maxHighlight = 0;
     double maxTileEdgeJump = 0.0;
     for (int y = hdrMerged.outHeight / 3; y < (2 * hdrMerged.outHeight) / 3; y += 2) {
         const uint16_t* row = hdrMerged.outLinearRgb16.ptr<uint16_t>(y);
+        for (int x = (hdrMerged.outWidth * 5) / 100; x < (hdrMerged.outWidth * 15) / 100; ++x) {
+            shadowSum += static_cast<double>(row[x * 3 + 1]);
+            shadowCnt++;
+        }
         for (int x = (hdrMerged.outWidth * 60) / 100; x < (hdrMerged.outWidth * 80) / 100; ++x) {
-            minHighlight = std::min(minHighlight, row[x * 3 + 1]);
+            const uint16_t g = row[x * 3 + 1];
+            minHighlight = std::min(minHighlight, g);
+            maxHighlight = std::max(maxHighlight, g);
             if (x > 4 && (x % 32) == 0) {
                 const double gPrev = static_cast<double>(row[(x - 1) * 3 + 1]);
                 const double gCurr = static_cast<double>(row[x * 3 + 1]);
@@ -1365,7 +1374,9 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
             }
         }
     }
-    EREBUS_REQUIRE(minHighlight > 20000);
+    const double meanShadow = (shadowCnt > 0) ? (shadowSum / shadowCnt) : 0.0;
+    EREBUS_REQUIRE(meanShadow > 6000.0);   // lifted well above linear ~0.06 (~3900)
+    EREBUS_REQUIRE(minHighlight > 20000 && maxHighlight < 65500);
     EREBUS_REQUIRE(maxTileEdgeJump < 0.05);
 
     const std::string hdrPath = outDir + "/hdr_bracket_2x.dng";

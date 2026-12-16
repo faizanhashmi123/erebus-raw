@@ -5214,9 +5214,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                 val anchorIso = if (hasMeteredStats) lockedIso else 400.coerceIn(minIso, maxIso)
                 val darkExp = (anchorExp / 4L).coerceAtLeast(minExp)
                 val darkIso = if (anchorExp / 4L < minExp) (anchorIso / 2).coerceIn(minIso, maxIso) else anchorIso
-                val maxBrightExp = minOf(maxExp, 125_000_000L)
-                val brightExp = (anchorExp * 4L).coerceAtMost(maxBrightExp)
-                val brightIso = if (anchorExp * 4L > maxBrightExp) (anchorIso * 2).coerceIn(minIso, maxIso) else anchorIso
+                val brightExp = (anchorExp * 4L).coerceAtMost(maxOf(anchorExp, 33_333_333L)).coerceAtMost(maxExp)
+                val brightIso = (anchorIso * (anchorExp * 4.0 / brightExp.coerceAtLeast(1L))).toInt().coerceIn(minIso, maxIso)
                 val tiers = listOf(
                     Triple(darkCount, darkExp, darkIso),
                     Triple(baseCount, anchorExp, anchorIso),

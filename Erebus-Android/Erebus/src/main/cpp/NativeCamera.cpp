@@ -2110,7 +2110,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
     try {
         motioncam::SuperResMergeConfig cfg;
         cfg.scaleFactor = std::max(1, std::min(3, static_cast<int>(scaleFactor)));
-        cfg.hdrBracket = false;
+        cfg.hdrBracket = (hdrBracket == JNI_TRUE);
         cfg.applyLut = (applyLut == JNI_TRUE) && lutPtr != nullptr && lutSize >= 2;
         cfg.curveMode = static_cast<int>(curveMode);
         cfg.monitorAsRec709 = (monitorAsRec709 == JNI_TRUE);

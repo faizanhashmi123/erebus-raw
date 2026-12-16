@@ -21,6 +21,8 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import com.erebus.raw.logging.ErebusLogger
 import com.erebus.raw.processor.NativeBitmapListener
 import com.erebus.raw.processor.NativeProcessor
@@ -142,6 +144,7 @@ object RawToMp4Exporter {
             var hasValidAudio = false
             if (audioPfd != null) {
                 runCatching {
+                    Os.lseek(audioPfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
                     FileInputStream(audioPfd.fileDescriptor).use { fis ->
                         val hdr = ByteArray(44)
                         if (fis.read(hdr) == 44 && hdr[0].toInt().toChar() == 'R' && hdr[8].toInt().toChar() == 'W') {
@@ -207,7 +210,20 @@ object RawToMp4Exporter {
             }
 
             val vInfo = MediaCodec.BufferInfo()
-            fun drainVideo(eos: Boolean) {
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val frameUs = (1_000_000.0 / fps).toLong().coerceAtLeast(8333L)
+            val matrix = Matrix()
+            var encodedVideoIdx = 0L
+
+            fun fixedFpsVideoPts(rawInfo: MediaCodec.BufferInfo): MediaCodec.BufferInfo {
+                // Canvas lock/unlock stamps wall-clock time (~4fps decode speed), whereas the container
+                // clip & AAC audio track run at exact nominal FPS: stamp deterministic frame-rate PTS.
+                val pts = encodedVideoIdx * frameUs
+                encodedVideoIdx++
+                return MediaCodec.BufferInfo().apply { set(rawInfo.offset, rawInfo.size, pts, rawInfo.flags) }
+            }
+
+            fun drainVideoNormalized(eos: Boolean) {
                 val vc = videoCodec ?: return
                 if (eos) runCatching { vc.signalEndOfInputStream() }
                 while (true) {
@@ -222,18 +238,17 @@ object RawToMp4Exporter {
                         idx >= 0 -> {
                             val ob = vc.getOutputBuffer(idx)
                             if (ob != null && (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && vInfo.size > 0) {
-                                writeOrQueue(true, ob, vInfo)
+                                writeOrQueue(true, ob, fixedFpsVideoPts(vInfo))
                             }
                             vc.releaseOutputBuffer(idx, false)
                             if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                         }
                         else -> if (!eos) break else if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                            // Keep draining briefly until EOS comes out
                             val retry = vc.dequeueOutputBuffer(vInfo, 25_000L)
                             if (retry < 0) break
                             val ob = vc.getOutputBuffer(retry)
                             if (ob != null && (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && vInfo.size > 0) {
-                                writeOrQueue(true, ob, vInfo)
+                                writeOrQueue(true, ob, fixedFpsVideoPts(vInfo))
                             }
                             vc.releaseOutputBuffer(retry, false)
                             if ((vInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -241,10 +256,6 @@ object RawToMp4Exporter {
                     }
                 }
             }
-
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-            val frameUs = (1_000_000.0 / fps).toLong().coerceAtLeast(8333L)
-            val matrix = Matrix()
 
             for (i in 0 until frameCount) {
                 if (listener.isCancelled()) return false
@@ -275,15 +286,16 @@ object RawToMp4Exporter {
                 } finally {
                     inputSurface.unlockCanvasAndPost(canvas)
                 }
-                drainVideo(eos = false)
+                drainVideoNormalized(eos = false)
 
                 val pct = ((i + 1) * (if (hasValidAudio) 85 else 98)) / frameCount
                 listener.onProgress(pct.coerceIn(0, 99))
             }
-            drainVideo(eos = true)
+            drainVideoNormalized(eos = true)
 
-            // Encode WAV audio if present
+            // Rewind WAV FD before streaming audio samples from wavDataOffset
             if (hasValidAudio && audioPfd != null && audioCodec != null) {
+                Os.lseek(audioPfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
                 val ac = audioCodec
                 val aInfo = MediaCodec.BufferInfo()
                 FileInputStream(audioPfd.fileDescriptor).use { fis ->
