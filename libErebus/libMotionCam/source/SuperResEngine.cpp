@@ -11,6 +11,7 @@
 #include "motioncam/CurveAndLutMath.h"
 #include "motioncam/FakeCameraSource.h"
 #include "motioncam/ImageProcessor.h"
+#include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -198,6 +199,280 @@ namespace motioncam {
                 }
             }
             return gPlane;
+        }
+
+        inline float srgbEncode01(float lin) {
+            const float c = clampf(lin, 0.0f, 1.0f);
+            return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(std::max(c, 1e-6f), 1.0f / 2.4f) - 0.055f);
+        }
+
+        inline float srgbDecode01(float srgb) {
+            const float c = clampf(srgb, 0.0f, 1.0f);
+            return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+
+        // Phase 3: Hasinoff/Mertens 2-Exposure Laplacian Pyramid Exposure Fusion + Camera2 Hardware Face Lift.
+        // Inputs:
+        //   hdrLum   (CV_32FC1, size fH x fW): unbaked merged linear scene luminance [0 .. hiScale]
+        //   linear16 (CV_16UC3, size outH x outW): untouched linear HDR RGB scaled by 1/hiScale
+        // Output:
+        //   outBgr8  (CV_8UC3, size outH x outW): natural sRGB finished frame preserving exact WB/skin chroma
+        void buildLaplacianHdrFinishedBgr8(
+                const cv::Mat& hdrLum,
+                const cv::Mat& linear16,
+                float hiScale,
+                const std::vector<cv::Vec4f>& faceRectsNorm,
+                cv::Mat& outBgr8)
+        {
+            const int fW = hdrLum.cols;
+            const int fH = hdrLum.rows;
+            const int outW = linear16.cols;
+            const int outH = linear16.rows;
+            if (fW < 16 || fH < 16 || outW < 16 || outH < 16) return;
+
+            // 1. Sample scene luminance percentiles (p10, p50, p99) + median luminance inside Camera2 face rects
+            std::vector<float> sceneSamples;
+            sceneSamples.reserve(16384);
+            const int sStepY = std::max(1, fH / 96);
+            const int sStepX = std::max(1, fW / 128);
+            for (int y = 0; y < fH; y += sStepY) {
+                const float* row = hdrLum.ptr<float>(y);
+                for (int x = 0; x < fW; x += sStepX) {
+                    const float v = row[x];
+                    if (v > 0.0f) sceneSamples.push_back(v);
+                }
+            }
+            float p10 = 0.03f, p50 = 0.20f, p99 = 1.0f;
+            if (!sceneSamples.empty()) {
+                std::sort(sceneSamples.begin(), sceneSamples.end());
+                p10 = sceneSamples[(sceneSamples.size() * 10) / 100];
+                p50 = sceneSamples[(sceneSamples.size() * 50) / 100];
+                p99 = sceneSamples[(sceneSamples.size() * 99) / 100];
+            }
+
+            float faceMedLum = -1.0f;
+            if (!faceRectsNorm.empty()) {
+                std::vector<float> faceSamples;
+                faceSamples.reserve(4096);
+                for (const auto& fr : faceRectsNorm) {
+                    const float fw = fr[2] - fr[0];
+                    const float fh = fr[3] - fr[1];
+                    if (fw <= 0.01f || fh <= 0.01f) continue;
+                    // Inset 15% from bounds so background bright bulbs/ceilings near hair don't skew face metering
+                    const int x0 = std::max(0, static_cast<int>(std::floor((fr[0] + 0.15f * fw) * fW)));
+                    const int x1 = std::min(fW, static_cast<int>(std::ceil((fr[2] - 0.15f * fw) * fW)));
+                    const int y0 = std::max(0, static_cast<int>(std::floor((fr[1] + 0.15f * fh) * fH)));
+                    const int y1 = std::min(fH, static_cast<int>(std::ceil((fr[3] - 0.15f * fh) * fH)));
+                    const int fStepX = std::max(1, (x1 - x0) / 32);
+                    const int fStepY = std::max(1, (y1 - y0) / 32);
+                    for (int y = y0; y < y1; y += fStepY) {
+                        const float* row = hdrLum.ptr<float>(y);
+                        for (int x = x0; x < x1; x += fStepX) {
+                            faceSamples.push_back(row[x]);
+                        }
+                    }
+                }
+                if (!faceSamples.empty()) {
+                    std::nth_element(faceSamples.begin(), faceSamples.begin() + faceSamples.size() / 2, faceSamples.end());
+                    faceMedLum = faceSamples[faceSamples.size() / 2];
+                }
+            }
+
+            // 2. Choose dynamic short (highlight-protect) & long (shadow/face-lift) exposure gains
+            const float gShort = 1.0f / std::max(1.0f, 0.40f * p99 + 0.35f);
+            const float gShadow = 0.14f / std::max(0.012f, p10);
+            float gFace = 0.0f;
+            if (faceMedLum > 0.0f) {
+                // Target ~0.48 sRGB (~0.20 linear post-tonemap) inside backlit face boxes
+                const bool backlit = (faceMedLum < 0.18f) || (faceMedLum < p50 * 0.85f);
+                gFace = backlit ? (0.24f / std::max(0.014f, faceMedLum)) : 1.0f;
+            }
+            const float gLong = clampf(std::max(gShadow, gFace), 2.2f, 11.5f);
+
+            // 3. Build elliptical Gaussian face mask [0..1] in fusion resolution
+            cv::Mat faceMask;
+            if (!faceRectsNorm.empty()) {
+                faceMask = cv::Mat::zeros(fH, fW, CV_32FC1);
+                for (const auto& fr : faceRectsNorm) {
+                    const float fw = fr[2] - fr[0];
+                    const float fh = fr[3] - fr[1];
+                    if (fw <= 0.01f || fh <= 0.01f) continue;
+                    const float cx = 0.5f * (fr[0] + fr[2]) * static_cast<float>(fW);
+                    const float cy = 0.5f * (fr[1] + fr[3]) * static_cast<float>(fH);
+                    const float invRx2 = 1.0f / std::max(4.0f, (0.58f * fw * fW) * (0.58f * fw * fW));
+                    const float invRy2 = 1.0f / std::max(4.0f, (0.58f * fh * fH) * (0.58f * fh * fH));
+                    const int x0 = std::max(0, static_cast<int>(std::floor((fr[0] - 0.35f * fw) * fW)));
+                    const int x1 = std::min(fW, static_cast<int>(std::ceil((fr[2] + 0.35f * fw) * fW)));
+                    const int y0 = std::max(0, static_cast<int>(std::floor((fr[1] - 0.35f * fh) * fH)));
+                    const int y1 = std::min(fH, static_cast<int>(std::ceil((fr[3] + 0.35f * fh) * fH)));
+                    for (int y = y0; y < y1; ++y) {
+                        const float dy = static_cast<float>(y) - cy;
+                        const float dy2 = dy * dy * invRy2;
+                        float* mRow = faceMask.ptr<float>(y);
+                        for (int x = x0; x < x1; ++x) {
+                            const float dx = static_cast<float>(x) - cx;
+                            const float d2 = dx * dx * invRx2 + dy2;
+                            if (d2 < 6.0f) {
+                                const float w = std::exp(-0.5f * d2);
+                                if (w > mRow[x]) mRow[x] = w;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. Synthesize E_short, E_long (sRGB [0..1]) and Mertens quality weights W_short, W_long
+            cv::Mat eShort(fH, fW, CV_32FC1);
+            cv::Mat eLong(fH, fW, CV_32FC1);
+            cv::Mat wShort(fH, fW, CV_32FC1);
+            cv::Mat wLong(fH, fW, CV_32FC1);
+
+            auto synthToneSrgb = [](float yLin) -> float {
+                // Filmic black toe preserves shadow blacks (no milky haze) + smooth highlight rolloff
+                const float toe = (yLin > 1e-6f) ? (yLin * (yLin / (yLin + 0.0020f))) : 0.0f;
+                const float comp = (toe * 1.12f) / (1.0f + 0.70f * toe);
+                return srgbEncode01(comp);
+            };
+
+            for (int y = 0; y < fH; ++y) {
+                const float* yRow = hdrLum.ptr<float>(y);
+                float* es = eShort.ptr<float>(y);
+                float* el = eLong.ptr<float>(y);
+                for (int x = 0; x < fW; ++x) {
+                    const float yv = yRow[x];
+                    es[x] = synthToneSrgb(yv * gShort);
+                    el[x] = synthToneSrgb(yv * gLong);
+                }
+            }
+
+            constexpr float kInv2Sigma2 = 1.0f / (2.0f * 0.22f * 0.22f);
+            const float satGuard = 0.78f * hiScale;
+            for (int y = 0; y < fH; ++y) {
+                const int ym1 = std::max(0, y - 1);
+                const int yp1 = std::min(fH - 1, y + 1);
+                const float* yRow = hdrLum.ptr<float>(y);
+                const float* esM = eShort.ptr<float>(ym1);
+                const float* esC = eShort.ptr<float>(y);
+                const float* esP = eShort.ptr<float>(yp1);
+                const float* elM = eLong.ptr<float>(ym1);
+                const float* elC = eLong.ptr<float>(y);
+                const float* elP = eLong.ptr<float>(yp1);
+                const float* fmRow = !faceMask.empty() ? faceMask.ptr<float>(y) : nullptr;
+                float* ws = wShort.ptr<float>(y);
+                float* wl = wLong.ptr<float>(y);
+
+                for (int x = 0; x < fW; ++x) {
+                    const int xm1 = std::max(0, x - 1);
+                    const int xp1 = std::min(fW - 1, x + 1);
+                    const float vs = esC[x];
+                    const float vl = elC[x];
+
+                    const float ds = vs - 0.50f;
+                    const float dl = vl - 0.50f;
+                    const float cs = std::abs(esC[xp1] - esC[xm1]) + std::abs(esP[x] - esM[x]);
+                    const float cl = std::abs(elC[xp1] - elC[xm1]) + std::abs(elP[x] - elM[x]);
+
+                    float q0 = std::exp(-ds * ds * kInv2Sigma2) * (1.0f + 0.30f * cs) + 1e-4f;
+                    float q1 = std::exp(-dl * dl * kInv2Sigma2) * (1.0f + 0.30f * cl) + 1e-4f;
+                    if (fmRow && fmRow[x] > 1e-3f && yRow[x] < satGuard && vs < 0.85f) {
+                        q1 *= (1.0f + 2.8f * fmRow[x]);
+                    }
+                    const float invSum = 1.0f / (q0 + q1);
+                    ws[x] = q0 * invSum;
+                    wl[x] = q1 * invSum;
+                }
+            }
+            faceMask.release();
+
+            // 5. Build 6..7 level Burt-Adelson Gaussian & Laplacian pyramids and fuse cleanly
+            int levels = 1;
+            int minDim = std::min(fW, fH);
+            while (levels < 7 && (minDim / 2) >= 6) {
+                minDim /= 2;
+                ++levels;
+            }
+            std::vector<cv::Mat> gShortPyr(levels), gLongPyr(levels), gW0Pyr(levels), gW1Pyr(levels);
+            gShortPyr[0] = eShort;
+            gLongPyr[0] = eLong;
+            gW0Pyr[0] = wShort;
+            gW1Pyr[0] = wLong;
+            for (int k = 1; k < levels; ++k) {
+                cv::pyrDown(gShortPyr[k - 1], gShortPyr[k]);
+                cv::pyrDown(gLongPyr[k - 1], gLongPyr[k]);
+                cv::pyrDown(gW0Pyr[k - 1], gW0Pyr[k]);
+                cv::pyrDown(gW1Pyr[k - 1], gW1Pyr[k]);
+            }
+
+            std::vector<cv::Mat> lFusePyr(levels);
+            lFusePyr[levels - 1] = gShortPyr[levels - 1].mul(gW0Pyr[levels - 1]) + gLongPyr[levels - 1].mul(gW1Pyr[levels - 1]);
+            for (int k = 0; k < levels - 1; ++k) {
+                cv::Mat upS, upL;
+                cv::pyrUp(gShortPyr[k + 1], upS, gShortPyr[k].size());
+                cv::pyrUp(gLongPyr[k + 1], upL, gLongPyr[k].size());
+                cv::Mat lapS = gShortPyr[k] - upS;
+                cv::Mat lapL = gLongPyr[k] - upL;
+                lFusePyr[k] = lapS.mul(gW0Pyr[k]) + lapL.mul(gW1Pyr[k]);
+            }
+            cv::Mat fusedSrgb = lFusePyr[levels - 1];
+            for (int k = levels - 2; k >= 0; --k) {
+                cv::Mat up;
+                cv::pyrUp(fusedSrgb, up, lFusePyr[k].size());
+                fusedSrgb = up + lFusePyr[k];
+            }
+
+            cv::Mat fusedFullSrgb;
+            if (fusedSrgb.cols == outW && fusedSrgb.rows == outH) {
+                fusedFullSrgb = fusedSrgb;
+            } else {
+                cv::resize(fusedSrgb, fusedFullSrgb, cv::Size(outW, outH), 0.0, 0.0, cv::INTER_LINEAR);
+            }
+
+            // 6. Reconstruct chrominance-preserving sRGB BGR8 from untouched linear RGB16 + fused luminance
+            outBgr8 = cv::Mat(outH, outW, CV_8UC3);
+            const float linScaleFromU16 = hiScale / 65535.0f;
+            const int hwT = static_cast<int>(std::thread::hardware_concurrency());
+            const int workers = std::max(1, std::min(8, hwT > 0 ? hwT : 4));
+            auto reconBand = [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) {
+                    const uint16_t* sRgb16 = linear16.ptr<uint16_t>(y);
+                    const float* fLumSrgb = fusedFullSrgb.ptr<float>(y);
+                    uint8_t* dstBgr = outBgr8.ptr<uint8_t>(y);
+                    for (int x = 0; x < outW; ++x) {
+                        const float lr = static_cast<float>(sRgb16[x * 3 + 0]) * linScaleFromU16;
+                        const float lg = static_cast<float>(sRgb16[x * 3 + 1]) * linScaleFromU16;
+                        const float lb = static_cast<float>(sRgb16[x * 3 + 2]) * linScaleFromU16;
+                        const float lumIn = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+                        const float targetY = srgbDecode01(fLumSrgb[x]);
+                        float outR, outG, outB;
+                        if (lumIn > 1e-6f) {
+                            const float ratio = clampf(targetY / lumIn, 0.03f, 14.0f);
+                            outR = lr * ratio;
+                            outG = lg * ratio;
+                            outB = lb * ratio;
+                            const float maxC = std::max(outR, std::max(outG, outB));
+                            if (maxC > 0.98f) {
+                                const float cRatio = 0.98f + 0.02f * ((maxC - 0.98f) / (1.0f + (maxC - 0.98f)));
+                                const float s = cRatio / maxC;
+                                outR *= s;
+                                outG *= s;
+                                outB *= s;
+                            }
+                        } else {
+                            outR = outG = outB = targetY;
+                        }
+                        dstBgr[x * 3 + 0] = static_cast<uint8_t>(clampf(srgbEncode01(outB) * 255.0f + 0.5f, 0.0f, 255.0f));
+                        dstBgr[x * 3 + 1] = static_cast<uint8_t>(clampf(srgbEncode01(outG) * 255.0f + 0.5f, 0.0f, 255.0f));
+                        dstBgr[x * 3 + 2] = static_cast<uint8_t>(clampf(srgbEncode01(outR) * 255.0f + 0.5f, 0.0f, 255.0f));
+                    }
+                }
+            };
+            if (workers == 1 || outH < 64) {
+                reconBand(0, outH);
+            } else {
+                std::vector<std::thread> ts;
+                for (int t = 0; t < workers; ++t) ts.emplace_back(reconBand, (outH * t) / workers, (outH * (t + 1)) / workers);
+                for (size_t t = 0; t < ts.size(); ++t) ts[t].join();
+            }
         }
 
         // Smooth O(W*H) separable box filter on a single-channel float plane using partial prefix sums.
@@ -1049,10 +1324,28 @@ namespace motioncam {
         float maxFrameEvGain = 1.0f;
         for (float eg : frameEvGain) maxFrameEvGain = std::max(maxFrameEvGain, eg);
 
-        // Compute coarse edge-preserving HDR log-illumination guided map (~384px wide) before banded merge
-        // so dark backlit faces receive local shadow lift while bright lights remain controlled with zero halos.
+        const bool useLutTop = cfg.applyLut && cfg.lutSize >= 2 && cfg.lutRgbData != nullptr;
+        const bool keepUnbakedLinearDng = cfg.hdrBracket && !useLutTop;
+        const bool needGuidedMap = cfg.hdrBracket && (!cfg.useLaplacianFusion || useLutTop);
+        const float hiScale = keepUnbakedLinearDng ? std::max(1.0f, maxFrameEvGain) : 1.0f;
+        out.baselineExposureEv = (keepUnbakedLinearDng && hiScale > 1.01f) ? std::log2(hiScale) : 0.0f;
+        out.refMetadata.baselineExposureEv = out.baselineExposureEv;
+
+        const int fuseDiv = (static_cast<int64_t>(outW) * static_cast<int64_t>(outH) > 18000000LL) ? 2 : 1;
+        const int fuseW = std::max(16, (fuseDiv == 2) ? ((outW + 1) / 2) : outW);
+        const int fuseH = std::max(16, (fuseDiv == 2) ? ((outH + 1) / 2) : outH);
+        cv::Mat hdrLumPlanar;
+        if (cfg.hdrBracket && cfg.useLaplacianFusion && !useLutTop) {
+            hdrLumPlanar = cv::Mat::zeros(fuseH, fuseW, CV_32FC1);
+        }
+        cv::Mat finishedUnrotBgr8;
+        if (keepUnbakedLinearDng && !cfg.useLaplacianFusion) {
+            finishedUnrotBgr8 = cv::Mat(outH, outW, CV_8UC3);
+        }
+
+        // Fallback GuidedLogMap only when Laplacian fusion is explicitly disabled or LUT baking needs pre-tonemap
         GuidedLogMap guideMap;
-        if (cfg.hdrBracket) {
+        if (needGuidedMap) {
             const int subStride = std::max(2, (std::max(rawW, rawH) / 384) & ~1);
             const int gw = std::max(16, (rawW - 2) / subStride);
             const int gh = std::max(16, (rawH - 2) / subStride);
@@ -1444,7 +1737,7 @@ namespace motioncam {
                             linG = linG + (lPeak - linG) * sDesat;
                             linB = linB + (lPeak - linB) * sDesat;
                         }
-                        if (cfg.hdrBracket) {
+                        if (cfg.hdrBracket && needGuidedMap && !keepUnbakedLinearDng) {
                             const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
                             if (lum > 1e-6f) {
                                 const float guideLog = std::log(lum + 1e-4f);
@@ -1480,7 +1773,7 @@ namespace motioncam {
                         if (std::abs(cfg.colorShadow) > 1e-4f) {
                             const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
                             const float shadowMask = std::exp(-lum * 8.0f);
-                            const float lift = cfg.colorShadow * 0.08f * shadowMask;
+                            const float lift = cfg.colorShadow * 0.08f * shadowMask * hiScale;
                             linR = std::max(0.0f, linR + lift);
                             linG = std::max(0.0f, linG + lift);
                             linB = std::max(0.0f, linB + lift);
@@ -1490,6 +1783,43 @@ namespace motioncam {
                             linR = std::max(0.0f, lum + (linR - lum) * cfg.colorChroma);
                             linG = std::max(0.0f, lum + (linG - lum) * cfg.colorChroma);
                             linB = std::max(0.0f, lum + (linB - lum) * cfg.colorChroma);
+                        }
+
+                        if (!hdrLumPlanar.empty() && ((fuseDiv == 1) || (((oy & 1) == 0) && ((ox & 1) == 0)))) {
+                            const int fx = (fuseDiv == 2) ? (ox >> 1) : ox;
+                            const int fy = (fuseDiv == 2) ? (oy >> 1) : oy;
+                            if (fx < fuseW && fy < fuseH) {
+                                hdrLumPlanar.ptr<float>(fy)[fx] = std::max(0.0f, 0.2126f * linR + 0.7152f * linG + 0.0722f * linB);
+                            }
+                        }
+
+                        if (keepUnbakedLinearDng && !cfg.useLaplacianFusion && !finishedUnrotBgr8.empty()) {
+                            float gr = linR, gg = linG, gb = linB;
+                            const float lum = 0.2126f * gr + 0.7152f * gg + 0.0722f * gb;
+                            if (lum > 1e-6f) {
+                                const float guideLog = std::log(lum + 1e-4f);
+                                float baseLog = guideLog;
+                                if (guideMap.valid) {
+                                    guideMap.evalBaseLog(
+                                        (static_cast<float>(ox) + 0.5f) / static_cast<float>(outW),
+                                        (static_cast<float>(oy) + 0.5f) / static_cast<float>(outH),
+                                        guideLog,
+                                        baseLog);
+                                }
+                                const float detailLog = clampf(guideLog - baseLog, -0.65f, 0.65f);
+                                const float yBase = std::max(1e-5f, std::exp(baseLog) - 1e-4f);
+                                const float baseBoost = 1.0f + 6.0f / std::pow(1.0f + yBase / 0.085f, 1.45f);
+                                const float yLift = yBase * baseBoost;
+                                const float w2 = guideMap.whiteRef * guideMap.whiteRef;
+                                const float yBaseOut = std::min(0.985f, (yLift * (1.0f + yLift / w2)) / (1.0f + yLift));
+                                const float yOut = std::min(1.0f, yBaseOut * std::exp(detailLog * 1.08f));
+                                const float k = clampf(yOut / lum, 0.04f, 8.5f);
+                                gr *= k; gg *= k; gb *= k;
+                            }
+                            uint8_t* dstB = finishedUnrotBgr8.ptr<uint8_t>(oy);
+                            dstB[ox * 3 + 0] = static_cast<uint8_t>(clampf(srgbEncode01(gb) * 255.0f + 0.5f, 0.0f, 255.0f));
+                            dstB[ox * 3 + 1] = static_cast<uint8_t>(clampf(srgbEncode01(gg) * 255.0f + 0.5f, 0.0f, 255.0f));
+                            dstB[ox * 3 + 2] = static_cast<uint8_t>(clampf(srgbEncode01(gr) * 255.0f + 0.5f, 0.0f, 255.0f));
                         }
 
                         if (useLut) {
@@ -1518,10 +1848,11 @@ namespace motioncam {
                             linB = decodeCurveCpp(gb, 0);
                         }
 
+                        const float invHiScale = 1.0f / hiScale;
                         const int dIdx = ox * 3;
-                        dstRow[dIdx + 0] = static_cast<uint16_t>(clampf(linR * 65535.0f + 0.5f, 0.0f, 65535.0f));
-                        dstRow[dIdx + 1] = static_cast<uint16_t>(clampf(linG * 65535.0f + 0.5f, 0.0f, 65535.0f));
-                        dstRow[dIdx + 2] = static_cast<uint16_t>(clampf(linB * 65535.0f + 0.5f, 0.0f, 65535.0f));
+                        dstRow[dIdx + 0] = static_cast<uint16_t>(clampf((linR * invHiScale) * 65535.0f + 0.5f, 0.0f, 65535.0f));
+                        dstRow[dIdx + 1] = static_cast<uint16_t>(clampf((linG * invHiScale) * 65535.0f + 0.5f, 0.0f, 65535.0f));
+                        dstRow[dIdx + 2] = static_cast<uint16_t>(clampf((linB * invHiScale) * 65535.0f + 0.5f, 0.0f, 65535.0f));
                     }
                 }
             };
@@ -1534,8 +1865,23 @@ namespace motioncam {
                 for (size_t t = 0; t < ts.size(); ++t) ts[t].join();
             }
 
-            if (onProgress) onProgress(40 + (55 * std::min(outH, oyBase + bandRows)) / outH);
+            if (onProgress) onProgress(40 + (48 * std::min(outH, oyBase + bandRows)) / outH);
         }
+
+        // Free band working memory before Laplacian pyramid finishing
+        refNorm.clear();
+        refNorm.shrink_to_fit();
+        acc6.clear();
+        acc6.shrink_to_fit();
+
+        if (!hdrLumPlanar.empty()) {
+            const auto& effFaces = !cfg.faceRectsNorm.empty() ? cfg.faceRectsNorm : out.refMetadata.faceRectsNorm;
+            buildLaplacianHdrFinishedBgr8(hdrLumPlanar, out.outLinearRgb16, hiScale, effFaces, out.outFinishedBgr8);
+            hdrLumPlanar.release();
+        } else if (!finishedUnrotBgr8.empty()) {
+            out.outFinishedBgr8 = finishedUnrotBgr8;
+        }
+        if (onProgress) onProgress(95);
 
         out.mergedFrames = numFrames;
         const double tcTot = totalTilesChecked.load();

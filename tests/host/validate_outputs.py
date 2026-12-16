@@ -207,6 +207,9 @@ def validate_hdr_and_lut_bayer_dngs(out_dir, dng_validate_bin):
         assert "*** Error" not in out and "*** Warning" not in out, f"dng_validate failed on {hdr_path}: {out}"
         meta = json.loads(run(["exiftool", "-j", "-n", hdr_path]))[0]
         assert int(meta["PhotometricInterpretation"]) == 34892, f"Expected LinearRaw 34892 on {hdr_path}"
+        baseline_ev = float(meta.get("BaselineExposure", 0.0))
+        assert baseline_ev > 2.5, f"Expected positive BaselineExposure (> 2.5 EV) on {hdr_path}, got {baseline_ev}"
+        assert meta.get("PreviewImage") is not None, f"Expected embedded JPEG PreviewImage in {hdr_path}"
 
     lut_path = os.path.join(out_dir, "lut_bayer_raw.dng")
     assert os.path.exists(lut_path), f"Missing {lut_path}"

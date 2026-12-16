@@ -1137,7 +1137,8 @@ namespace motioncam {
                 const RawImageMetadata& imageMetadata,
                 const ScreenOrientation orientation,
                 const bool enableCompression,
-                dng_stream& dngStream)
+                dng_stream& dngStream,
+                const cv::Mat* customPreviewBgr8 = nullptr)
         {
             const int width = linearRgb16.cols;
             const int height = linearRgb16.rows;
@@ -1165,6 +1166,9 @@ namespace motioncam {
             PopulateCommonDngTagsAndExif(
                     *negative, cameraMetadata, imageMetadata, orientation,
                     width, height, cropL, cropT, cropW, cropH, imageMetadata.exportBurnCrop);
+            if (std::abs(imageMetadata.baselineExposureEv) > 1e-4f) {
+                negative->SetBaselineExposure(static_cast<real64>(imageMetadata.baselineExposureEv));
+            }
 
             // Graded pixels are Linear Rec.709 / sRGB; embed D50 PCS <-> Linear sRGB matrices so DNG readers preserve LUT colors verbatim
             AutoPtr<dng_camera_profile> profile(new dng_camera_profile());
@@ -1195,50 +1199,56 @@ namespace motioncam {
             // Android MediaStore / Gallery / BitmapFactory & quick-look open Linear DNG thumbnails cleanly.
             dng_preview_list previewList;
             if (width >= 64 && height >= 64) {
-                const int maxThumbSide = 1024;
-                int smallW = width;
-                int smallH = height;
-                if (width >= height && width > maxThumbSide) {
-                    smallW = maxThumbSide;
-                    smallH = std::max(16, (height * maxThumbSide) / width);
-                } else if (height > width && height > maxThumbSide) {
-                    smallH = maxThumbSide;
-                    smallW = std::max(16, (width * maxThumbSide) / height);
-                }
-                cv::Mat smallRgb16;
-                cv::resize(linearRgb16, smallRgb16, cv::Size(smallW, smallH), 0.0, 0.0, cv::INTER_AREA);
-                cv::Mat smallBgr8(smallH, smallW, CV_8UC3);
-                for (int y = 0; y < smallH; ++y) {
-                    const uint16_t* sRow = smallRgb16.ptr<uint16_t>(y);
-                    uint8_t* dRow = smallBgr8.ptr<uint8_t>(y);
-                    for (int x = 0; x < smallW; ++x) {
-                        for (int c = 0; c < 3; ++c) {
-                            const float lin = static_cast<float>(sRow[x * 3 + c]) / 65535.0f;
-                            const float srgb = (lin <= 0.0031308f)
-                                ? (12.92f * lin)
-                                : (1.055f * std::pow(std::max(lin, 1e-6f), 1.0f / 2.4f) - 0.055f);
-                            dRow[x * 3 + (2 - c)] = static_cast<uint8_t>(
-                                std::max(0.0f, std::min(255.0f, srgb * 255.0f + 0.5f)));
+                if (customPreviewBgr8 != nullptr && !customPreviewBgr8->empty() &&
+                    customPreviewBgr8->type() == CV_8UC3)
+                {
+                    appendJpegPreviewFromBgr8(host, previewList, *customPreviewBgr8, 1024, true, "Erebus HDR Preview");
+                } else {
+                    const int maxThumbSide = 1024;
+                    int smallW = width;
+                    int smallH = height;
+                    if (width >= height && width > maxThumbSide) {
+                        smallW = maxThumbSide;
+                        smallH = std::max(16, (height * maxThumbSide) / width);
+                    } else if (height > width && height > maxThumbSide) {
+                        smallH = maxThumbSide;
+                        smallW = std::max(16, (width * maxThumbSide) / height);
+                    }
+                    cv::Mat smallRgb16;
+                    cv::resize(linearRgb16, smallRgb16, cv::Size(smallW, smallH), 0.0, 0.0, cv::INTER_AREA);
+                    cv::Mat smallBgr8(smallH, smallW, CV_8UC3);
+                    for (int y = 0; y < smallH; ++y) {
+                        const uint16_t* sRow = smallRgb16.ptr<uint16_t>(y);
+                        uint8_t* dRow = smallBgr8.ptr<uint8_t>(y);
+                        for (int x = 0; x < smallW; ++x) {
+                            for (int c = 0; c < 3; ++c) {
+                                const float lin = static_cast<float>(sRow[x * 3 + c]) / 65535.0f;
+                                const float srgb = (lin <= 0.0031308f)
+                                    ? (12.92f * lin)
+                                    : (1.055f * std::pow(std::max(lin, 1e-6f), 1.0f / 2.4f) - 0.055f);
+                                dRow[x * 3 + (2 - c)] = static_cast<uint8_t>(
+                                    std::max(0.0f, std::min(255.0f, srgb * 255.0f + 0.5f)));
+                            }
                         }
                     }
-                }
-                std::vector<uint8_t> jpgBytes;
-                std::vector<int> jpgParams;
-                jpgParams.push_back(cv::IMWRITE_JPEG_QUALITY);
-                jpgParams.push_back(88);
-                if (cv::imencode(".jpg", smallBgr8, jpgBytes, jpgParams) && !jpgBytes.empty()) {
-                    AutoPtr<dng_jpeg_preview> jpegPreview(new dng_jpeg_preview());
-                    jpegPreview->fInfo.fIsPrimary = true;
-                    jpegPreview->fInfo.fApplicationName.Set("Erebus RAW");
-                    jpegPreview->fInfo.fColorSpace = previewColorSpace_sRGB;
-                    jpegPreview->fPreviewSize = dng_point(smallH, smallW);
-                    jpegPreview->fPhotometricInterpretation = piYCbCr;
-                    jpegPreview->fYCbCrSubSampling = dng_point(2, 2);
-                    jpegPreview->fYCbCrPositioning = 2;
-                    jpegPreview->fCompressedData.Reset(host.Allocate(static_cast<uint32>(jpgBytes.size())));
-                    std::memcpy(jpegPreview->fCompressedData->Buffer(), jpgBytes.data(), jpgBytes.size());
-                    AutoPtr<dng_preview> basePreview(jpegPreview.Release());
-                    previewList.Append(basePreview);
+                    std::vector<uint8_t> jpgBytes;
+                    std::vector<int> jpgParams;
+                    jpgParams.push_back(cv::IMWRITE_JPEG_QUALITY);
+                    jpgParams.push_back(88);
+                    if (cv::imencode(".jpg", smallBgr8, jpgBytes, jpgParams) && !jpgBytes.empty()) {
+                        AutoPtr<dng_jpeg_preview> jpegPreview(new dng_jpeg_preview());
+                        jpegPreview->fInfo.fIsPrimary = true;
+                        jpegPreview->fInfo.fApplicationName.Set("Erebus RAW");
+                        jpegPreview->fInfo.fColorSpace = previewColorSpace_sRGB;
+                        jpegPreview->fPreviewSize = dng_point(smallH, smallW);
+                        jpegPreview->fPhotometricInterpretation = piYCbCr;
+                        jpegPreview->fYCbCrSubSampling = dng_point(2, 2);
+                        jpegPreview->fYCbCrPositioning = 2;
+                        jpegPreview->fCompressedData.Reset(host.Allocate(static_cast<uint32>(jpgBytes.size())));
+                        std::memcpy(jpegPreview->fCompressedData->Buffer(), jpgBytes.data(), jpgBytes.size());
+                        AutoPtr<dng_preview> basePreview(jpegPreview.Release());
+                        previewList.Append(basePreview);
+                    }
                 }
             }
 
@@ -1279,11 +1289,12 @@ namespace motioncam {
                 const RawImageMetadata& imageMetadata,
                 const ScreenOrientation orientation,
                 const bool enableCompression,
-                const int fd)
+                const int fd,
+                const cv::Mat* customPreviewBgr8)
         {
             #if defined(__APPLE__) || defined(__ANDROID__) || defined(__linux__)
                 dng_fd_stream stream(fd, true);
-                WriteFilteredLinearDngInternal(linearRgb16, false, cameraMetadata, imageMetadata, orientation, enableCompression, stream);
+                WriteFilteredLinearDngInternal(linearRgb16, false, cameraMetadata, imageMetadata, orientation, enableCompression, stream, customPreviewBgr8);
                 stream.Flush();
             #endif
         }
@@ -1294,10 +1305,11 @@ namespace motioncam {
                 const RawImageMetadata& imageMetadata,
                 const ScreenOrientation orientation,
                 const bool enableCompression,
-                const std::string& outputPath)
+                const std::string& outputPath,
+                const cv::Mat* customPreviewBgr8)
         {
             dng_file_stream stream(outputPath.c_str(), true);
-            WriteFilteredLinearDngInternal(linearRgb16, false, cameraMetadata, imageMetadata, orientation, enableCompression, stream);
+            WriteFilteredLinearDngInternal(linearRgb16, false, cameraMetadata, imageMetadata, orientation, enableCompression, stream, customPreviewBgr8);
             stream.Flush();
         }
 
@@ -1307,13 +1319,14 @@ namespace motioncam {
                 const RawImageMetadata& imageMetadata,
                 const ScreenOrientation orientation,
                 const bool enableCompression,
-                const int fd)
+                const int fd,
+                const cv::Mat* customPreviewBgr8)
         {
             #if defined(__APPLE__) || defined(__ANDROID__) || defined(__linux__)
                 dng_fd_stream stream(fd, true);
                 cv::Mat moved = linearRgb16;
                 linearRgb16.release();
-                WriteFilteredLinearDngInternal(moved, true, cameraMetadata, imageMetadata, orientation, enableCompression, stream);
+                WriteFilteredLinearDngInternal(moved, true, cameraMetadata, imageMetadata, orientation, enableCompression, stream, customPreviewBgr8);
                 stream.Flush();
             #endif
         }

@@ -755,14 +755,16 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
             float[] shadingFloats,
             double[] noiseDoubles,
             int screenOrientation,
-            int rawTypeCode)
+            int rawTypeCode,
+            int faceCount,
+            float[] faceRectsNorm)
     {
         PushJavaCaptureMetadata(
                 timestampNs, neutralR, neutralG, neutralB, iso, exposureTimeNs,
                 exposureCompensation, focusDistanceDiopters,
                 dynBl0, dynBl1, dynBl2, dynBl3, dynWhiteLevel,
                 shadingW, shadingH, shadingFloats, noiseDoubles,
-                screenOrientation, rawTypeCode);
+                screenOrientation, rawTypeCode, faceCount, faceRectsNorm);
     }
 
     private native boolean Create();
@@ -996,5 +998,7 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
             float[] shadingFloats,
             double[] noiseDoubles,
             int screenOrientation,
-            int rawTypeCode);
+            int rawTypeCode,
+            int faceCount,
+            float[] faceRectsNorm);
 }

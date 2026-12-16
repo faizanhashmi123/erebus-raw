@@ -36,7 +36,8 @@ namespace motioncam {
             exportCropTop(0),
             exportCropWidth(0),
             exportCropHeight(0),
-            exportBurnCrop(false)
+            exportBurnCrop(false),
+            baselineExposureEv(0.0f)
         {
         }
 
@@ -73,6 +74,8 @@ namespace motioncam {
             exportCropWidth(other.exportCropWidth),
             exportCropHeight(other.exportCropHeight),
             exportBurnCrop(other.exportBurnCrop),
+            baselineExposureEv(other.baselineExposureEv),
+            faceRectsNorm(other.faceRectsNorm),
             lensShadingMap(other.lensShadingMap)
         {
         }
@@ -110,6 +113,8 @@ namespace motioncam {
             exportCropWidth(other.exportCropWidth),
             exportCropHeight(other.exportCropHeight),
             exportBurnCrop(other.exportBurnCrop),
+            baselineExposureEv(other.baselineExposureEv),
+            faceRectsNorm(std::move(other.faceRectsNorm)),
             lensShadingMap(std::move(other.lensShadingMap))
         {
         }
@@ -150,6 +155,8 @@ namespace motioncam {
             exportCropWidth = obj.exportCropWidth;
             exportCropHeight = obj.exportCropHeight;
             exportBurnCrop = obj.exportBurnCrop;
+            baselineExposureEv = obj.baselineExposureEv;
+            faceRectsNorm = obj.faceRectsNorm;
             lensShadingMap = obj.lensShadingMap;
 
             return *this;
@@ -192,6 +199,8 @@ namespace motioncam {
         int32_t exportCropWidth;
         int32_t exportCropHeight;
         bool exportBurnCrop;
+        float baselineExposureEv;
+        std::vector<cv::Vec4f> faceRectsNorm; // normalized [left, top, right, bottom] in active sensor coords [0..1]
         
         void updateShadingMap(const std::vector<cv::Mat>& shadingMap) {
             this->lensShadingMap = shadingMap;

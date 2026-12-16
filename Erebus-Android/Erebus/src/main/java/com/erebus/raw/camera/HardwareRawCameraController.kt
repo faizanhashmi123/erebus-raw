@@ -125,6 +125,9 @@ class HardwareRawCameraController(
     // Pre-allocated scratch buffers on cameraHandler to minimize GC per frame
     private var shadingScratch = FloatArray(1)
     private var noiseScratch = DoubleArray(8)
+    private val faceNormScratch = FloatArray(16)
+    private val faceDetectSupportedCache = HashMap<String, Boolean>()
+    private val activeArrayRectCache = HashMap<String, Rect>()
 
     private var activeSessionGeneration: Long = 0L
     private var watchdogGeneration: Long = 0L
@@ -614,6 +617,23 @@ class HardwareRawCameraController(
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
 
+            val statsCamId = target.effectivePhysicalId ?: target.cameraId
+            val supportsFace = faceDetectSupportedCache.getOrPut(statsCamId) {
+                runCatching {
+                    val chars = cameraManager?.getCameraCharacteristics(statsCamId) ?: return@getOrPut false
+                    chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
+                        activeArrayRectCache[statsCamId] = it
+                    }
+                    val modes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+                    modes?.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true
+                }.getOrDefault(false)
+            }
+            if (supportsFace && !p.focusForVideo) {
+                builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
+            } else {
+                builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)
+            }
+
             val roundFps = p.fps.roundToInt().coerceIn(15, 240)
             val chosenRange = selectAeFpsRange(camCap.aeTargetFpsRanges, roundFps, manualAe = !p.autoExposure)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenRange)
@@ -689,7 +709,7 @@ class HardwareRawCameraController(
                         result: TotalCaptureResult
                     ) {
                         if (activeSession !== session) return
-                        handleCaptureResultOnHandler(result, physicalId)
+                        handleCaptureResultOnHandler(result, physicalId, statsCamId, camCap)
                     }
 
                     override fun onCaptureFailed(
@@ -708,7 +728,12 @@ class HardwareRawCameraController(
         }
     }
 
-    private fun handleCaptureResultOnHandler(totalResult: TotalCaptureResult, physicalId: String?) {
+    private fun handleCaptureResultOnHandler(
+        totalResult: TotalCaptureResult,
+        physicalId: String?,
+        statsCamId: String,
+        camCap: CameraDeviceCapability
+    ) {
         val result: CaptureResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !physicalId.isNullOrBlank()) {
             totalResult.physicalCameraTotalResults[physicalId] ?: totalResult
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !physicalId.isNullOrBlank()) {
@@ -776,6 +801,34 @@ class HardwareRawCameraController(
         }
         val noiseArg = if (noiseOutLen == noiseScratch.size) noiseScratch else noiseScratch.copyOf(noiseOutLen)
 
+        var faceCount = 0
+        val rawFaces = result.get(CaptureResult.STATISTICS_FACES)
+            ?: totalResult.get(CaptureResult.STATISTICS_FACES)
+        if (rawFaces != null && rawFaces.isNotEmpty()) {
+            val aaRect = activeArrayRectCache[statsCamId]
+            val aaL = (aaRect?.left ?: 0).toFloat()
+            val aaT = (aaRect?.top ?: 0).toFloat()
+            val aaW = (aaRect?.width() ?: camCap.activeArrayWidth).coerceAtLeast(1).toFloat()
+            val aaH = (aaRect?.height() ?: camCap.activeArrayHeight).coerceAtLeast(1).toFloat()
+            val sorted = rawFaces.sortedByDescending { it.bounds.width().toLong() * it.bounds.height().toLong() }
+            for (f in sorted) {
+                if (faceCount >= 4) break
+                val b = f.bounds
+                val nl = ((b.left - aaL) / aaW).coerceIn(0f, 1f)
+                val nt = ((b.top - aaT) / aaH).coerceIn(0f, 1f)
+                val nr = ((b.right - aaL) / aaW).coerceIn(0f, 1f)
+                val nb = ((b.bottom - aaT) / aaH).coerceIn(0f, 1f)
+                if (nr > nl + 0.01f && nb > nt + 0.01f) {
+                    val base = faceCount * 4
+                    faceNormScratch[base + 0] = nl
+                    faceNormScratch[base + 1] = nt
+                    faceNormScratch[base + 2] = nr
+                    faceNormScratch[base + 3] = nb
+                    faceCount++
+                }
+            }
+        }
+
         activeNativeCamera?.pushJavaCaptureMetadata(
             timestampNs,
             nR, nG, nB,
@@ -793,7 +846,9 @@ class HardwareRawCameraController(
             shadingScratch,
             noiseArg,
             controlParams.screenOrientationCode,
-            0
+            0,
+            faceCount,
+            if (faceCount > 0) faceNormScratch else null
         )
 
         onExposureUpdate(iso, expNs, focusDiop)

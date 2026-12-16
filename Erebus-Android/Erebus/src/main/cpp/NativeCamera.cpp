@@ -2252,6 +2252,10 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
                 if (merged.isLinearRgb) {
                     cv::Mat cropped = merged.outLinearRgb16(cv::Rect(scL, scT, scW, scH)).clone();
                     merged.outLinearRgb16 = cropped;
+                    if (!merged.outFinishedBgr8.empty()) {
+                        cv::Mat croppedPrev = merged.outFinishedBgr8(cv::Rect(scL, scT, scW, scH)).clone();
+                        merged.outFinishedBgr8 = croppedPrev;
+                    }
                 } else {
                     cv::Mat cropped = merged.outBayerU16(cv::Rect(scL, scT, scW, scH)).clone();
                     merged.outBayerU16 = cropped;
@@ -2273,7 +2277,23 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
 
         if (jpegFd >= 0) {
             cv::Mat bgr8;
-            if (merged.isLinearRgb && !merged.outLinearRgb16.empty()) {
+            if (merged.isLinearRgb && !merged.outFinishedBgr8.empty()) {
+                switch (orient) {
+                    case motioncam::ScreenOrientation::PORTRAIT:
+                        cv::rotate(merged.outFinishedBgr8, bgr8, cv::ROTATE_90_CLOCKWISE);
+                        break;
+                    case motioncam::ScreenOrientation::REVERSE_PORTRAIT:
+                        cv::rotate(merged.outFinishedBgr8, bgr8, cv::ROTATE_90_COUNTERCLOCKWISE);
+                        break;
+                    case motioncam::ScreenOrientation::REVERSE_LANDSCAPE:
+                        cv::rotate(merged.outFinishedBgr8, bgr8, cv::ROTATE_180);
+                        break;
+                    case motioncam::ScreenOrientation::LANDSCAPE:
+                    default:
+                        bgr8 = merged.outFinishedBgr8;
+                        break;
+                }
+            } else if (merged.isLinearRgb && !merged.outLinearRgb16.empty()) {
                 const int w = merged.outLinearRgb16.cols;
                 const int h = merged.outLinearRgb16.rows;
                 cv::Mat unrotBgr(h, w, CV_8UC3);
@@ -2339,13 +2359,15 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
 
         if (dngFd >= 0) {
             if (merged.isLinearRgb) {
+                const cv::Mat* previewPtr = (!merged.outFinishedBgr8.empty()) ? &merged.outFinishedBgr8 : nullptr;
                 motioncam::util::WriteFilteredLinearDngOwned(
                         merged.outLinearRgb16,
                         snap->cameraMetadata,
                         merged.refMetadata,
                         orient,
                         enableCompression == JNI_TRUE,
-                        dngFd);
+                        dngFd,
+                        previewPtr);
             } else if (cfg.applyLut && lutPtr && lutSize >= 2) {
                 motioncam::util::DngLutProfileConfig lutCfg;
                 lutCfg.profileName = "Erebus Film LUT";
@@ -2782,7 +2804,9 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_PushJavaCaptureMe
         jfloatArray jshadingFloats,
         jdoubleArray jnoiseDoubles,
         jint screenOrientation,
-        jint rawTypeCode)
+        jint rawTypeCode,
+        jint faceCount,
+        jfloatArray jfaceRectsNorm)
 {
     std::shared_ptr<RawImageConsumer> consumer;
     {
@@ -2833,6 +2857,25 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_PushJavaCaptureMe
         if (n > 0) {
             md.noiseProfile.resize(n);
             env->GetDoubleArrayRegion(jnoiseDoubles, 0, n, md.noiseProfile.data());
+        }
+    }
+
+    if (jfaceRectsNorm && faceCount > 0) {
+        const jsize len = env->GetArrayLength(jfaceRectsNorm);
+        const int capped = std::min<int>(faceCount, static_cast<int>(len) / 4);
+        if (capped > 0) {
+            std::vector<float> tmp(static_cast<size_t>(capped) * 4u);
+            env->GetFloatArrayRegion(jfaceRectsNorm, 0, capped * 4, tmp.data());
+            md.faceRectsNorm.reserve(static_cast<size_t>(capped));
+            for (int i = 0; i < capped; ++i) {
+                const float l = tmp[static_cast<size_t>(i) * 4u + 0];
+                const float t = tmp[static_cast<size_t>(i) * 4u + 1];
+                const float r = tmp[static_cast<size_t>(i) * 4u + 2];
+                const float b = tmp[static_cast<size_t>(i) * 4u + 3];
+                if (r > l + 0.01f && b > t + 0.01f) {
+                    md.faceRectsNorm.emplace_back(l, t, r, b);
+                }
+            }
         }
     }
 

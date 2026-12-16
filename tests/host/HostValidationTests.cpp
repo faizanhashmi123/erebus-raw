@@ -1350,41 +1350,104 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
     EREBUS_REQUIRE(hdrMerged.outWidth == w * 2 && hdrMerged.outHeight == h * 2);
 
     // Inspect backlit dark face (fx in 0.02..0.10 -> 0.025..0.06 linear) vs room wall (fx in 0.35..0.48) vs bright bulb (fx in 0.65..0.82):
-    // Local guided HDR+ tone mapping must lift dark faces well (> 7000) while keeping wall moderate (< 50000) and bright bulb unclipped (< 65500) & seam-free.
-    double shadowSum = 0.0;
-    size_t shadowCnt = 0;
-    double wallSum = 0.0;
-    size_t wallCnt = 0;
-    uint16_t minHighlight = 65535;
-    uint16_t maxHighlight = 0;
-    double maxTileEdgeJump = 0.0;
+    // 1) outLinearRgb16 MUST remain strictly linear/unbaked with BaselineExposure > 2.5 EV so Lightroom/darktable open it bright without baking pixels.
+    // 2) outFinishedBgr8 MUST apply Synthetic 2-Exposure Laplacian Fusion: lifted shadow, preserved highlight, and zero tile seams.
+    EREBUS_REQUIRE(hdrMerged.baselineExposureEv > 2.5f);
+    EREBUS_REQUIRE(hdrMerged.refMetadata.baselineExposureEv > 2.5f);
+    EREBUS_REQUIRE(!hdrMerged.outFinishedBgr8.empty());
+    EREBUS_REQUIRE(hdrMerged.outFinishedBgr8.cols == hdrMerged.outWidth && hdrMerged.outFinishedBgr8.rows == hdrMerged.outHeight);
+    EREBUS_REQUIRE(hdrMerged.outFinishedBgr8.type() == CV_8UC3);
+
+    double shadowLinSum = 0.0;
+    size_t shadowLinCnt = 0;
+    double highlightLinSum = 0.0;
+    size_t highlightLinCnt = 0;
+    uint16_t maxHighlightLin = 0;
+    double shadowBgrSum = 0.0;
+    size_t shadowBgrCnt = 0;
+    double wallBgrSum = 0.0;
+    size_t wallBgrCnt = 0;
+    double bulbBgrSum = 0.0;
+    size_t bulbBgrCnt = 0;
+    double maxTileEdgeJumpBgr = 0.0;
+
     for (int y = hdrMerged.outHeight / 3; y < (2 * hdrMerged.outHeight) / 3; y += 2) {
-        const uint16_t* row = hdrMerged.outLinearRgb16.ptr<uint16_t>(y);
+        const uint16_t* linRow = hdrMerged.outLinearRgb16.ptr<uint16_t>(y);
+        const cv::Vec3b* bgrRow = hdrMerged.outFinishedBgr8.ptr<cv::Vec3b>(y);
         for (int x = (hdrMerged.outWidth * 2) / 100; x < (hdrMerged.outWidth * 10) / 100; ++x) {
-            shadowSum += static_cast<double>(row[x * 3 + 1]);
-            shadowCnt++;
+            shadowLinSum += static_cast<double>(linRow[x * 3 + 1]);
+            shadowLinCnt++;
+            shadowBgrSum += 0.2126 * bgrRow[x][2] + 0.7152 * bgrRow[x][1] + 0.0722 * bgrRow[x][0];
+            shadowBgrCnt++;
         }
         for (int x = (hdrMerged.outWidth * 35) / 100; x < (hdrMerged.outWidth * 48) / 100; ++x) {
-            wallSum += static_cast<double>(row[x * 3 + 1]);
-            wallCnt++;
+            wallBgrSum += 0.2126 * bgrRow[x][2] + 0.7152 * bgrRow[x][1] + 0.0722 * bgrRow[x][0];
+            wallBgrCnt++;
         }
         for (int x = (hdrMerged.outWidth * 65) / 100; x < (hdrMerged.outWidth * 82) / 100; ++x) {
-            const uint16_t g = row[x * 3 + 1];
-            minHighlight = std::min(minHighlight, g);
-            maxHighlight = std::max(maxHighlight, g);
+            const uint16_t g = linRow[x * 3 + 1];
+            highlightLinSum += static_cast<double>(g);
+            highlightLinCnt++;
+            maxHighlightLin = std::max(maxHighlightLin, g);
+            bulbBgrSum += 0.2126 * bgrRow[x][2] + 0.7152 * bgrRow[x][1] + 0.0722 * bgrRow[x][0];
+            bulbBgrCnt++;
             if (x > 4 && (x % 32) == 0) {
-                const double gPrev = static_cast<double>(row[(x - 1) * 3 + 1]);
-                const double gCurr = static_cast<double>(row[x * 3 + 1]);
-                maxTileEdgeJump = std::max(maxTileEdgeJump, std::abs(gCurr - gPrev) / 65535.0);
+                const double yPrev = 0.2126 * bgrRow[x - 1][2] + 0.7152 * bgrRow[x - 1][1] + 0.0722 * bgrRow[x - 1][0];
+                const double yCurr = 0.2126 * bgrRow[x][2] + 0.7152 * bgrRow[x][1] + 0.0722 * bgrRow[x][0];
+                maxTileEdgeJumpBgr = std::max(maxTileEdgeJumpBgr, std::abs(yCurr - yPrev) / 255.0);
             }
         }
     }
-    const double meanShadow = (shadowCnt > 0) ? (shadowSum / shadowCnt) : 0.0;
-    const double meanWall = (wallCnt > 0) ? (wallSum / wallCnt) : 0.0;
-    EREBUS_REQUIRE(meanShadow > 7000.0);
-    EREBUS_REQUIRE(meanWall < 52000.0);
-    EREBUS_REQUIRE(minHighlight > 25000 && maxHighlight < 65500);
-    EREBUS_REQUIRE(maxTileEdgeJump < 0.05);
+    const double meanShadowLin = (shadowLinCnt > 0) ? (shadowLinSum / shadowLinCnt) : 0.0;
+    const double meanHighlightLin = (highlightLinCnt > 0) ? (highlightLinSum / highlightLinCnt) : 0.0;
+    const double meanShadowBgr = (shadowBgrCnt > 0) ? (shadowBgrSum / shadowBgrCnt) : 0.0;
+    const double meanWallBgr = (wallBgrCnt > 0) ? (wallBgrSum / wallBgrCnt) : 0.0;
+    const double meanBulbBgr = (bulbBgrCnt > 0) ? (bulbBgrSum / bulbBgrCnt) : 0.0;
+
+    EREBUS_REQUIRE(meanShadowLin > 0.0 && (meanHighlightLin / meanShadowLin) > 20.0);
+    EREBUS_REQUIRE(maxHighlightLin < 65500);
+    EREBUS_REQUIRE(meanShadowBgr >= 75.0 && meanShadowBgr <= 195.0);
+    EREBUS_REQUIRE(meanWallBgr >= 85.0 && meanWallBgr <= 245.0);
+    EREBUS_REQUIRE(meanBulbBgr >= 195.0);
+    EREBUS_REQUIRE(maxTileEdgeJumpBgr < 0.05);
+
+    // 1b. Hardware Face-Aware Backlit Lift (STATISTICS_FACES):
+    // Inject a backlit face rectangle over fx=0.02..0.16, fy=0.25..0.75; face region should lift cleanly toward ~0.45-0.55 sRGB
+    // while bright bulb stays intact. Also verify GuidedLogMap fallback (useLaplacianFusion=false) produces a valid finished frame.
+    motioncam::SuperResMergeConfig faceCfg;
+    faceCfg.scaleFactor = 2;
+    faceCfg.hdrBracket = true;
+    faceCfg.useLaplacianFusion = true;
+    faceCfg.faceRectsNorm.push_back(cv::Vec4f(0.02f, 0.25f, 0.16f, 0.75f));
+    auto faceMerged = motioncam::SuperResEngine::mergeBurst(hdrBurst, camMeta, faceCfg);
+    EREBUS_REQUIRE(faceMerged.success && !faceMerged.outFinishedBgr8.empty());
+    double faceBgrSum = 0.0;
+    size_t faceBgrCnt = 0;
+    double faceBulbSum = 0.0;
+    size_t faceBulbCnt = 0;
+    for (int y = faceMerged.outHeight / 3; y < (2 * faceMerged.outHeight) / 3; y += 2) {
+        const cv::Vec3b* bgrRow = faceMerged.outFinishedBgr8.ptr<cv::Vec3b>(y);
+        for (int x = (faceMerged.outWidth * 2) / 100; x < (faceMerged.outWidth * 10) / 100; ++x) {
+            faceBgrSum += 0.2126 * bgrRow[x][2] + 0.7152 * bgrRow[x][1] + 0.0722 * bgrRow[x][0];
+            faceBgrCnt++;
+        }
+        for (int x = (faceMerged.outWidth * 65) / 100; x < (faceMerged.outWidth * 82) / 100; ++x) {
+            faceBulbSum += 0.2126 * bgrRow[x][2] + 0.7152 * bgrRow[x][1] + 0.0722 * bgrRow[x][0];
+            faceBulbCnt++;
+        }
+    }
+    const double meanFaceBgr = (faceBgrCnt > 0) ? (faceBgrSum / faceBgrCnt) : 0.0;
+    const double meanFaceBulbBgr = (faceBulbCnt > 0) ? (faceBulbSum / faceBulbCnt) : 0.0;
+    EREBUS_REQUIRE(meanFaceBgr >= 95.0 && meanFaceBgr <= 185.0);
+    EREBUS_REQUIRE(meanFaceBgr >= meanShadowBgr - 1.0);
+    EREBUS_REQUIRE(meanFaceBulbBgr >= 195.0);
+
+    motioncam::SuperResMergeConfig fallbackCfg;
+    fallbackCfg.scaleFactor = 2;
+    fallbackCfg.hdrBracket = true;
+    fallbackCfg.useLaplacianFusion = false;
+    auto fallbackMerged = motioncam::SuperResEngine::mergeBurst(hdrBurst, camMeta, fallbackCfg);
+    EREBUS_REQUIRE(fallbackMerged.success && !fallbackMerged.outFinishedBgr8.empty());
 
     // 1c. Verify 2-tier Shasta HDR (6x short/base 0 EV + 2x long +2.5 EV with local moving object in long frames)
     // Per-pixel photometric spatial deghosting must reject moving bright patch cleanly without tile blocks.
@@ -1486,7 +1549,8 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
     const std::string hdrPath = outDir + "/hdr_bracket_2x.dng";
     motioncam::util::WriteFilteredLinearDng(
         hdrMerged.outLinearRgb16, camMeta, hdrMerged.refMetadata,
-        motioncam::ScreenOrientation::LANDSCAPE, true, hdrPath);
+        motioncam::ScreenOrientation::LANDSCAPE, true, hdrPath,
+        &hdrMerged.outFinishedBgr8);
 
     // 2. WriteDngWithLut -> must keep true Bayer RAW + embedded LookTable + ToneCurve + JPEG Preview!
     std::vector<uint16_t> baseU16;
@@ -1521,8 +1585,9 @@ void testHdrBracketAndLutBayerDng(const std::string& outDir) {
 
     struct stat lutSt{};
     EREBUS_REQUIRE(::stat(lutDngPath.c_str(), &lutSt) == 0 && lutSt.st_size > 100000);
-    std::cout << "[PASS] HDR Bracket 2x seam-free (minHighlight=" << minHighlight
-              << ", maxTileEdgeJump=" << maxTileEdgeJump
+    std::cout << "[PASS] HDR Bracket 2x Laplacian Fusion + Face Lift (baselineEV=" << hdrMerged.baselineExposureEv
+              << ", meanShadowBgr=" << meanShadowBgr << ", meanFaceBgr=" << meanFaceBgr
+              << ", meanBulbBgr=" << meanBulbBgr << ", maxTileEdgeJumpBgr=" << maxTileEdgeJumpBgr
               << ") & true Bayer DNG with LookTable + JPEG preview verified.\n";
 }
 

@@ -142,21 +142,24 @@ namespace motioncam {
                                     const RawImageMetadata& imageMetadata,
                                     const ScreenOrientation orientation,
                                     const bool enableCompression,
-                                    const int fd);
+                                    const int fd,
+                                    const cv::Mat* customPreviewBgr8 = nullptr);
 
         void WriteFilteredLinearDng(const cv::Mat& linearRgb16,
                                     const RawCameraMetadata& cameraMetadata,
                                     const RawImageMetadata& imageMetadata,
                                     const ScreenOrientation orientation,
                                     const bool enableCompression,
-                                    const std::string& outputPath);
+                                    const std::string& outputPath,
+                                    const cv::Mat* customPreviewBgr8 = nullptr);
 
         void WriteFilteredLinearDngOwned(cv::Mat& linearRgb16,
                                          const RawCameraMetadata& cameraMetadata,
                                          const RawImageMetadata& imageMetadata,
                                          const ScreenOrientation orientation,
                                          const bool enableCompression,
-                                         const int fd);
+                                         const int fd,
+                                         const cv::Mat* customPreviewBgr8 = nullptr);
 
         std::string GetRequiredSettingAsString(const json11::Json& json, const std::string& key);
         int GetRequiredSettingAsInt(const json11::Json& json, const std::string& key);

@@ -63,6 +63,10 @@ namespace motioncam {
         float colorChroma = 1.0f;
         float colorShadow = 0.0f;
         bool hdrBracket = false;
+        /** Phase 3: Use 2-exposure Laplacian pyramid fusion for SDR finishing (false falls back to GuidedLogMap). */
+        bool useLaplacianFusion = true;
+        /** Optional face bounding boxes [left, top, right, bottom] in normalized active sensor coords [0..1]. */
+        std::vector<cv::Vec4f> faceRectsNorm;
     };
 
     struct SuperResMergeResult {
@@ -77,8 +81,10 @@ namespace motioncam {
         double meanGhostFraction = 0.0;
         double alignMs = 0.0;
         double mergeMs = 0.0;
-        cv::Mat outBayerU16;     // Valid when !isLinearRgb (scaleFactor == 1)
-        cv::Mat outLinearRgb16;  // Valid when isLinearRgb (scaleFactor >= 2, CV_16UC3)
+        float baselineExposureEv = 0.0f;
+        cv::Mat outBayerU16;      // Valid when !isLinearRgb (scaleFactor == 1)
+        cv::Mat outLinearRgb16;   // Unbaked Linear RGB (CV_16UC3) when isLinearRgb
+        cv::Mat outFinishedBgr8;  // Laplacian-fused / face-lifted sRGB BGR8 for JPEG & embedded DNG preview
         RawImageMetadata refMetadata;
     };
 
