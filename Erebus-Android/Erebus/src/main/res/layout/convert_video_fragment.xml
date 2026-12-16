@@ -551,6 +551,23 @@
                     android:visibility="gone" />
 
                 <TextView
+                    android:id="@+id/detailOpenWithBtn"
+                    style="@style/Erebus.Text.Body"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_erebus_pill"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingTop="10dp"
+                    android:paddingBottom="10dp"
+                    android:text="Open With..."
+                    android:textColor="@color/erebus_amber"
+                    android:textStyle="bold" />
+
+                <TextView
                     android:id="@+id/detailShareBtn"
                     style="@style/Erebus.Text.Body"
                     android:layout_width="match_parent"

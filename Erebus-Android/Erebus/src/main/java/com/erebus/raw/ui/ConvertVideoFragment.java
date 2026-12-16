@@ -149,6 +149,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
     private TextView mDetailStatusText;
     private TextView mDetailExportDngBtn;
     private TextView mDetailExportMlvBtn;
+    private TextView mDetailOpenWithBtn;
     private TextView mDetailShareBtn;
     private TextView mDetailDeleteBtn;
     private TextView mDetailMoveBtn;
@@ -396,11 +397,21 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
                 ? MediaStore.Images.Media.RELATIVE_PATH + " LIKE ? AND (" + MediaStore.Images.Media.DISPLAY_NAME + " LIKE ? OR " + MediaStore.Images.Media.DISPLAY_NAME + " LIKE ?)"
                 : "(" + MediaStore.Images.Media.DISPLAY_NAME + " LIKE ? OR " + MediaStore.Images.Media.DISPLAY_NAME + " LIKE ?)";
         String[] args = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? new String[] {"%Erebus%", "%.dng", "%_FLT_%.jpg"}
-                : new String[] {"EREBUS_%.dng", "EREBUS_%_FLT_%.jpg"};
+                ? new String[] {"%Erebus%", "%.dng", "%.jpg"}
+                : new String[] {"EREBUS_%.dng", "EREBUS_%.jpg"};
 
-        Map<String, Uri> companionJpgUris = new HashMap<>();
-        Map<String, Long> companionJpgSizes = new HashMap<>();
+        final class PendingJpg {
+            final Uri uri;
+            final String disp;
+            final long size;
+            final long createdMs;
+            final int w;
+            final int h;
+            PendingJpg(Uri uri, String disp, long size, long createdMs, int w, int h) {
+                this.uri = uri; this.disp = disp; this.size = size; this.createdMs = createdMs; this.w = w; this.h = h;
+            }
+        }
+        Map<String, PendingJpg> jpgCandidates = new HashMap<>();
         try (Cursor c = requireContext().getContentResolver().query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 projection,
@@ -419,12 +430,12 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
                 if (disp == null) continue;
                 Uri uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id);
                 String lower = disp.toLowerCase(Locale.ROOT);
-                if (lower.endsWith(".jpg")) {
+                if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
                     int fltIdx = disp.toUpperCase(Locale.ROOT).indexOf("_FLT_");
-                    if (fltIdx > 0) {
-                        String baseKey = disp.substring(0, fltIdx).toUpperCase(Locale.ROOT);
-                        companionJpgUris.put(baseKey, uri);
-                        companionJpgSizes.put(baseKey, size);
+                    String rawBase = (fltIdx > 0) ? disp.substring(0, fltIdx) : disp;
+                    String jpgKey = normalisedName(rawBase);
+                    if (jpgKey != null && !jpgCandidates.containsKey(jpgKey)) {
+                        jpgCandidates.put(jpgKey, new PendingJpg(uri, disp, size, dateModSec * 1000L, w, h));
                     }
                     continue;
                 }
@@ -437,12 +448,19 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
                 entry.setRawPhotoInfo(w, h, "4:3");
                 entries.put(key, entry);
             }
-            for (Map.Entry<String, Uri> pair : companionJpgUris.entrySet()) {
+            for (Map.Entry<String, PendingJpg> pair : jpgCandidates.entrySet()) {
+                PendingJpg jpg = pair.getValue();
                 VideoEntry owner = entries.get(pair.getKey());
                 if (owner != null) {
-                    owner.setCompanionPreviewUri(pair.getValue());
-                    Long jpgSize = companionJpgSizes.get(pair.getKey());
-                    if (jpgSize != null) owner.addSizeBytes(jpgSize);
+                    owner.setCompanionPreviewUri(jpg.uri);
+                    owner.addSizeBytes(jpg.size);
+                } else if (!entries.containsKey(pair.getKey())) {
+                    VideoEntry jpgOnly = new VideoEntry(pair.getKey());
+                    jpgOnly.addVideoUri(jpg.uri);
+                    jpgOnly.addSizeBytes(jpg.size);
+                    jpgOnly.setCreatedAt(jpg.createdMs);
+                    jpgOnly.setRawPhotoInfo(jpg.w, jpg.h, "JPEG");
+                    entries.put(pair.getKey(), jpgOnly);
                 }
             }
         } catch (Exception ignored) {
@@ -564,6 +582,7 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         mDetailStatusText = view.findViewById(R.id.detailStatusText);
         mDetailExportDngBtn = view.findViewById(R.id.detailExportDngBtn);
         mDetailExportMlvBtn = view.findViewById(R.id.detailExportMlvBtn);
+        mDetailOpenWithBtn = view.findViewById(R.id.detailOpenWithBtn);
         mDetailShareBtn = view.findViewById(R.id.detailShareBtn);
         mDetailDeleteBtn = view.findViewById(R.id.detailDeleteBtn);
         mDetailMoveBtn = view.findViewById(R.id.detailMoveBtn);
@@ -582,7 +601,8 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         mExportSheetSpaceText = view.findViewById(R.id.exportSheetSpaceText);
         mExportSheetConfirmBtn = view.findViewById(R.id.exportSheetConfirmBtn);
 
-        TextFitHelper.enforceNoMidWordCut(mDetailClipName);
+        TextFitHelper.enforceNoMidWordCut(mDetailOpenWithBtn);
+        TextFitHelper.enforceNoMidWordCut(mDetailShareBtn);
         TextFitHelper.enforceNoMidWordCut(mDetailBurnCropCheckbox);
         CheckBox vignetteCb = view.findViewById(R.id.correctVignette);
         CheckBox deleteCb = view.findViewById(R.id.deleteAfterExport);
@@ -683,6 +703,16 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
             if (mDetailEntry != null) {
                 doQueueItemWithMode(mDetailEntry, VideoProcessWorker.WorkerMode.EXPORT_MLV);
             }
+        });
+        mDetailOpenWithBtn.setOnClickListener(v -> {
+            if (mDetailEntry != null) openEntryWithExternalViewer(mDetailEntry, false);
+        });
+        mDetailOpenWithBtn.setOnLongClickListener(v -> {
+            if (mDetailEntry != null) {
+                openEntryWithExternalViewer(mDetailEntry, true);
+                return true;
+            }
+            return false;
         });
         mDetailShareBtn.setOnClickListener(v -> {
             if (mDetailEntry != null) shareEntry(mDetailEntry);
@@ -1498,9 +1528,15 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         if (entry.isLogVideo() || entry.isRawPhoto()) {
             mDetailExportDngBtn.setVisibility(View.GONE);
             mDetailExportMlvBtn.setVisibility(View.GONE);
+            mDetailOpenWithBtn.setVisibility(View.VISIBLE);
+            String prefLabel = getPreferredViewerLabel(entry.isRawPhoto());
+            mDetailOpenWithBtn.setText(prefLabel != null && !prefLabel.isEmpty()
+                    ? ("Open in " + prefLabel + " (hold to change)")
+                    : "Open With...");
         } else {
             mDetailExportDngBtn.setVisibility(View.VISIBLE);
             mDetailExportMlvBtn.setVisibility(View.GONE);
+            mDetailOpenWithBtn.setVisibility(View.GONE);
             mDetailExportDngBtn.setText(isQueued ? getString(R.string.cancel) : "Export");
         }
         mDetailDeleteBtn.setEnabled(!isQueued);
@@ -1541,6 +1577,155 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
             }
         }
         return rawUri;
+    }
+
+    private String viewerPrefsKeyPkg(boolean isPhoto) {
+        return isPhoto ? "erebus_default_photo_viewer_pkg" : "erebus_default_video_viewer_pkg";
+    }
+
+    private String viewerPrefsKeyLabel(boolean isPhoto) {
+        return isPhoto ? "erebus_default_photo_viewer_label" : "erebus_default_video_viewer_label";
+    }
+
+    private String getPreferredViewerPkg(boolean isPhoto) {
+        if (getContext() == null) return null;
+        return requireContext().getSharedPreferences(SettingsViewModel.CAMERA_SHARED_PREFS, Context.MODE_PRIVATE)
+                .getString(viewerPrefsKeyPkg(isPhoto), null);
+    }
+
+    private String getPreferredViewerLabel(boolean isPhoto) {
+        if (getContext() == null) return null;
+        return requireContext().getSharedPreferences(SettingsViewModel.CAMERA_SHARED_PREFS, Context.MODE_PRIVATE)
+                .getString(viewerPrefsKeyLabel(isPhoto), null);
+    }
+
+    private void savePreferredViewer(boolean isPhoto, String pkg, String label) {
+        if (getContext() == null) return;
+        SharedPreferences.Editor ed = requireContext()
+                .getSharedPreferences(SettingsViewModel.CAMERA_SHARED_PREFS, Context.MODE_PRIVATE)
+                .edit();
+        if (pkg == null || pkg.isEmpty()) {
+            ed.remove(viewerPrefsKeyPkg(isPhoto)).remove(viewerPrefsKeyLabel(isPhoto));
+        } else {
+            ed.putString(viewerPrefsKeyPkg(isPhoto), pkg).putString(viewerPrefsKeyLabel(isPhoto), label);
+        }
+        ed.apply();
+    }
+
+    private void openEntryWithExternalViewer(VideoEntry entry, boolean forceChooser) {
+        if (getContext() == null || entry == null) return;
+        Uri rawTarget = null;
+        if (entry.isRawPhoto()) {
+            // Prefer companion JPEG if present so gallery viewers show full preview fast; fallback to primary DNG/JPEG URI
+            if (entry.getCompanionPreviewUri() != null) {
+                rawTarget = entry.getCompanionPreviewUri();
+            } else if (!entry.getVideoUris().isEmpty()) {
+                rawTarget = entry.getVideoUris().iterator().next();
+            }
+        } else if (!entry.getVideoUris().isEmpty()) {
+            rawTarget = entry.getVideoUris().iterator().next();
+        }
+        Uri viewUri = toShareableUri(rawTarget);
+        if (viewUri == null) {
+            Toast.makeText(requireContext(), "No viewable media file found", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String mime;
+        if (entry.isRawPhoto()) {
+            boolean isJpeg = entry.getCompanionPreviewUri() != null || "JPEG".equalsIgnoreCase(entry.getFpsLabel());
+            mime = isJpeg ? "image/jpeg" : "image/x-adobe-dng";
+        } else {
+            mime = "video/*";
+        }
+
+        Intent baseIntent = new Intent(Intent.ACTION_VIEW);
+        baseIntent.setDataAndType(viewUri, mime);
+        baseIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+        final boolean isPhoto = entry.isRawPhoto();
+        String savedPkg = forceChooser ? null : getPreferredViewerPkg(isPhoto);
+        if (savedPkg != null && !savedPkg.isEmpty()) {
+            Intent direct = new Intent(baseIntent);
+            direct.setPackage(savedPkg);
+            try {
+                startActivity(direct);
+                return;
+            } catch (Exception ignored) {
+                savePreferredViewer(isPhoto, null, null);
+            }
+        }
+
+        android.content.pm.PackageManager pm = requireContext().getPackageManager();
+        java.util.List<android.content.pm.ResolveInfo> handlers = pm.queryIntentActivities(baseIntent, 0);
+        if ((handlers == null || handlers.isEmpty()) && "image/x-adobe-dng".equals(mime)) {
+            baseIntent.setDataAndType(viewUri, "image/*");
+            handlers = pm.queryIntentActivities(baseIntent, 0);
+        }
+        if (handlers == null || handlers.isEmpty()) {
+            try {
+                startActivity(Intent.createChooser(baseIntent, "Open With..."));
+            } catch (Exception e) {
+                Toast.makeText(requireContext(), "No compatible viewer app found", Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+
+        final java.util.List<android.content.pm.ResolveInfo> deduped = new java.util.ArrayList<>();
+        final java.util.Set<String> seenPkgs = new java.util.HashSet<>();
+        for (android.content.pm.ResolveInfo ri : handlers) {
+            if (ri.activityInfo != null && ri.activityInfo.packageName != null && !seenPkgs.contains(ri.activityInfo.packageName)) {
+                seenPkgs.add(ri.activityInfo.packageName);
+                deduped.add(ri);
+            }
+        }
+
+        final CharSequence[] titles = new CharSequence[deduped.size()];
+        for (int i = 0; i < deduped.size(); i++) {
+            titles[i] = deduped.get(i).loadLabel(pm);
+        }
+
+        LinearLayout header = new LinearLayout(requireContext());
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(48, 36, 48, 8);
+        TextView titleTv = new TextView(requireContext());
+        titleTv.setText("Open With");
+        titleTv.setTextSize(18f);
+        titleTv.setTypeface(titleTv.getTypeface(), android.graphics.Typeface.BOLD);
+        titleTv.setTextColor(ContextCompat.getColor(requireContext(), R.color.erebus_text_primary));
+        header.addView(titleTv);
+        CheckBox alwaysCb = new CheckBox(requireContext());
+        alwaysCb.setText("Set as default for full preview");
+        alwaysCb.setChecked(true);
+        alwaysCb.setTextColor(ContextCompat.getColor(requireContext(), R.color.erebus_amber));
+        header.addView(alwaysCb);
+
+        new AlertDialog.Builder(requireActivity(), R.style.BasicDialog)
+                .setCustomTitle(header)
+                .setItems(titles, (dialog, which) -> {
+                    android.content.pm.ResolveInfo chosen = deduped.get(which);
+                    String pkg = chosen.activityInfo.packageName;
+                    String label = chosen.loadLabel(pm).toString();
+                    if (alwaysCb.isChecked()) {
+                        savePreferredViewer(isPhoto, pkg, label);
+                        if (mDetailEntry != null) {
+                            mDetailOpenWithBtn.setText("Open in " + label + " (hold to change)");
+                        }
+                    } else if (forceChooser) {
+                        savePreferredViewer(isPhoto, null, null);
+                        if (mDetailEntry != null) {
+                            mDetailOpenWithBtn.setText("Open With...");
+                        }
+                    }
+                    Intent launch = new Intent(baseIntent);
+                    launch.setPackage(pkg);
+                    try {
+                        startActivity(launch);
+                    } catch (Exception ex) {
+                        Toast.makeText(requireContext(), "Unable to open in " + label, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     private void shareEntry(VideoEntry entry) {

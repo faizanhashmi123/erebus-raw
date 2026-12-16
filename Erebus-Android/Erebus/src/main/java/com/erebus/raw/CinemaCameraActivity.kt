@@ -5371,6 +5371,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 burnCrop = burnCrop,
                 applyFilmFilter = applyFilmFilter,
                 filterSpec = filterSpec,
+                outFormat = uiState.photoOutputFormat,
                 keepBurstFrames = keepSourceFrames
             )
         }
@@ -5390,6 +5391,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         burnCrop: Boolean,
         applyFilmFilter: Boolean,
         filterSpec: PhotoFilterSpec,
+        outFormat: PhotoOutputFormat,
         keepBurstFrames: Boolean
     ) {
         val pendingJobs = activeMergeJobs.incrementAndGet()
@@ -5432,17 +5434,27 @@ class CinemaCameraActivity : AppCompatActivity(),
                     resLabel,
                     if (useLut) filterSpec.id else null
                 )
+                val jpgFilename = PhotoMediaStoreHelper.photoJpegFilename(filename)
                 val orientDeg = when (screenOrient) {
                     NativeCameraBuffer.ScreenOrientation.PORTRAIT -> 90
                     NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT -> 270
                     NativeCameraBuffer.ScreenOrientation.REVERSE_LANDSCAPE -> 180
                     NativeCameraBuffer.ScreenOrientation.LANDSCAPE -> 0
                 }
-                val pending = PhotoMediaStoreHelper.createPendingDng(this, filename, orientDeg)
-                if (pending == null) {
+                val pendingDng = if (outFormat.savesDng) {
+                    PhotoMediaStoreHelper.createPendingDng(this, filename, orientDeg)
+                } else null
+                val pendingJpg = if (outFormat.savesJpeg) {
+                    PhotoMediaStoreHelper.createPendingJpeg(this, jpgFilename, 0)
+                } else null
+                if ((outFormat.savesDng && pendingDng == null) || (outFormat.savesJpeg && pendingJpg == null)) {
+                    pendingDng?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    pendingJpg?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
                     ErebusLogger.e(TAG, "Failed creating MediaStore entry for $filename")
                     return@execute
                 }
+                val rawFd = pendingDng?.pfd?.detachFd() ?: -1
+                val jpgFd = pendingJpg?.pfd?.detachFd() ?: -1
                 val stats = DoubleArray(12)
                 var lastNotifiedPct = -1
                 val ok = runCatching {
@@ -5450,7 +5462,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                         burstHandle,
                         scaleFactor,
                         hdrBracket,
-                        pending.pfd.detachFd(),
+                        rawFd,
+                        jpgFd,
                         screenOrient,
                         lossless,
                         cropLeft,
@@ -5483,15 +5496,18 @@ class CinemaCameraActivity : AppCompatActivity(),
                     )
                 }.getOrDefault(false)
 
+                val savedLabel = if (outFormat.savesDng) filename else jpgFilename
                 if (ok) {
-                    PhotoMediaStoreHelper.publishPendingDng(this, pending)
+                    pendingDng?.let { PhotoMediaStoreHelper.publishPendingDng(this, it) }
+                    pendingJpg?.let { PhotoMediaStoreHelper.publishPendingDng(this, it) }
                     ErebusLogger.i(
                         TAG,
                         String.format(
                             Locale.US,
-                            "Merged %d frames -> %s (%dx%d, subpx=%.3fpx, ghost=%.2f%%, align=%.0fms, merge=%.0fms, write=%.0fms)",
+                            "Merged %d frames -> %s (%s, %dx%d, subpx=%.3fpx, ghost=%.2f%%, align=%.0fms, merge=%.0fms, write=%.0fms)",
                             stats[0].toInt(),
-                            filename,
+                            savedLabel,
+                            outFormat.id,
                             stats[10].toInt(),
                             stats[11].toInt(),
                             stats[8],
@@ -5502,11 +5518,12 @@ class CinemaCameraActivity : AppCompatActivity(),
                         )
                     )
                 } else {
-                    PhotoMediaStoreHelper.abortPendingDng(this, pending)
-                    ErebusLogger.e(TAG, "Super-Resolution merge failed for $filename")
+                    pendingDng?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    pendingJpg?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
+                    ErebusLogger.e(TAG, "Super-Resolution merge failed for $savedLabel")
                 }
 
-                updateMergeProgressNotification(if (ok) filename else "Merge failed", 100, done = true)
+                updateMergeProgressNotification(if (ok) savedLabel else "Merge failed", 100, done = true)
                 mainHandler.post {
                     if (!isActivityStoppedOrDead()) {
                         refreshTelemetrySnapshot(runDiskBenchmark = false)

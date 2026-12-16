@@ -985,11 +985,11 @@ namespace motioncam {
             1.0f / std::max(1.0f, static_cast<float>(whiteLevel) - bl[2]),
             1.0f / std::max(1.0f, static_cast<float>(whiteLevel) - bl[3])
         };
-        const float rawAs0 = out.refMetadata.asShot[0] > 0.0f ? out.refMetadata.asShot[0] : 1.0f;
-        const float rawAs1 = out.refMetadata.asShot[1] > 0.0f ? out.refMetadata.asShot[1] : 1.0f;
-        const float rawAs2 = out.refMetadata.asShot[2] > 0.0f ? out.refMetadata.asShot[2] : 1.0f;
-        const float maxAs = std::max(rawAs0, std::max(rawAs1, rawAs2));
-        const float cap0 = rawAs0 / maxAs, cap1 = rawAs1 / maxAs, cap2 = rawAs2 / maxAs;
+        const float cw0 = cameraWhite[0] > 0.0f ? cameraWhite[0] : (out.refMetadata.asShot[0] > 0.0f ? out.refMetadata.asShot[0] : 1.0f);
+        const float cw1 = cameraWhite[1] > 0.0f ? cameraWhite[1] : (out.refMetadata.asShot[1] > 0.0f ? out.refMetadata.asShot[1] : 1.0f);
+        const float cw2 = cameraWhite[2] > 0.0f ? cameraWhite[2] : (out.refMetadata.asShot[2] > 0.0f ? out.refMetadata.asShot[2] : 1.0f);
+        const float maxCw = std::max(cw0, std::max(cw1, cw2));
+        const float cap0 = cw0 / maxCw, cap1 = cw1 / maxCw, cap2 = cw2 / maxCw;
 
         // Unpack + normalize reference Bayer once (~48 MB float scratch)
         std::vector<float> refNorm(static_cast<size_t>(rawW) * rawH);
@@ -1110,8 +1110,8 @@ namespace motioncam {
                         const float qMax = std::max(std::max(q4[0], q4[1]), std::max(q4[2], q4[3]));
                         float expW = 1.0f;
                         if (!isDarkest) {
-                            if (qMax >= 0.94f) continue;
-                            const float u = clampf((qMax - 0.76f) / 0.18f, 0.0f, 1.0f);
+                            if (qMax >= 0.90f) continue;
+                            const float u = clampf((qMax - 0.72f) / 0.18f, 0.0f, 1.0f);
                             expW = shadowPref * (1.0f - (u * u * (3.0f - 2.0f * u)));
                         } else {
                             expW = std::max(0.45f, shadowPref);
@@ -1237,7 +1237,13 @@ namespace motioncam {
                         const uint16_t* rawRow = bandU16Ptr ? (bandU16Ptr + static_cast<size_t>(iy - iyBand0) * rawW) : nullptr;
                         const float* normRow = normFullPtr ? (normFullPtr + static_cast<size_t>(iy) * rawW) : nullptr;
                         const int oddY = iy & 1;
+                        const int iyPartner = rawRow
+                                ? std::max(iyBand0, std::min(iyBand1 - 1, iy ^ 1))
+                                : std::max(0, std::min(rawH - 1, iy ^ 1));
+                        const uint16_t* rawPartnerRow = bandU16Ptr ? (bandU16Ptr + static_cast<size_t>(iyPartner - iyBand0) * rawW) : nullptr;
+                        const float* normPartnerRow = normFullPtr ? (normFullPtr + static_cast<size_t>(iyPartner) * rawW) : nullptr;
                         const int phaseBase = oddY * 2;
+                        const int phasePartnerBase = (iyPartner & 1) * 2;
                         const int chanEven = cfaAtPhase(cfa, 0, oddY);
                         const int chanOdd = cfaAtPhase(cfa, 1, oddY);
 
@@ -1292,8 +1298,17 @@ namespace motioncam {
                             float expW = 1.0f;
                             if (cfg.hdrBracket) {
                                 if (!isDarkestBracket) {
-                                    if (valRaw >= 0.94f) continue; // never mix saturated higher-EV pixels into recovered highlights
-                                    const float u = clampf((valRaw - 0.76f) / 0.18f, 0.0f, 1.0f);
+                                    // Check full 2x2 Bayer quad so G clipping never leaves R/B behind (prevents magenta highlights)
+                                    const int ixP = std::max(0, std::min(rawW - 1, ix ^ 1));
+                                    const float q01 = normRow ? normRow[ixP]
+                                            : clampf((static_cast<float>(rawRow[ixP]) - bl[phaseBase + (ixP & 1)]) * invDen[phaseBase + (ixP & 1)], 0.0f, 1.0f);
+                                    const float q10 = normPartnerRow ? normPartnerRow[ix]
+                                            : clampf((static_cast<float>(rawPartnerRow[ix]) - bl[phasePartnerBase + oddX]) * invDen[phasePartnerBase + oddX], 0.0f, 1.0f);
+                                    const float q11 = normPartnerRow ? normPartnerRow[ixP]
+                                            : clampf((static_cast<float>(rawPartnerRow[ixP]) - bl[phasePartnerBase + (ixP & 1)]) * invDen[phasePartnerBase + (ixP & 1)], 0.0f, 1.0f);
+                                    const float quadMax = std::max(std::max(valRaw, q01), std::max(q10, q11));
+                                    if (quadMax >= 0.90f) continue;
+                                    const float u = clampf((quadMax - 0.72f) / 0.18f, 0.0f, 1.0f);
                                     const float hiKeep = 1.0f - (u * u * (3.0f - 2.0f * u));
                                     expW = shadowPref * hiKeep;
                                 } else {
@@ -1412,6 +1427,7 @@ namespace motioncam {
                         float sb = resolveChan(2);
 
                         const float hiMax = cfg.hdrBracket ? maxFrameEvGain : 1.0f;
+                        const float rawPeakRatio = std::max(sr, std::max(sg, sb)) / std::max(1e-4f, hiMax);
                         sr = std::min(sr, cap0 * hiMax);
                         sg = std::min(sg, cap1 * hiMax);
                         sb = std::min(sb, cap2 * hiMax);
@@ -1419,6 +1435,15 @@ namespace motioncam {
                         float linR = std::max(0.0f, m00 * sr + m01 * sg + m02 * sb);
                         float linG = std::max(0.0f, m10 * sr + m11 * sg + m12 * sb);
                         float linB = std::max(0.0f, m20 * sr + m21 * sg + m22 * sb);
+                        // Smooth neutral desaturation when sensor channels hit ceiling (>= 90% ADU) so G clipping never turns highlights magenta
+                        if (rawPeakRatio > 0.90f) {
+                            const float desatU = clampf((rawPeakRatio - 0.90f) / 0.09f, 0.0f, 1.0f);
+                            const float sDesat = desatU * desatU * (3.0f - 2.0f * desatU);
+                            const float lPeak = std::max(linR, std::max(linG, linB));
+                            linR = linR + (lPeak - linR) * sDesat;
+                            linG = linG + (lPeak - linG) * sDesat;
+                            linB = linB + (lPeak - linB) * sDesat;
+                        }
                         if (cfg.hdrBracket) {
                             const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
                             if (lum > 1e-6f) {

@@ -131,6 +131,12 @@ public class VideoEntry implements Cloneable {
                 ? new SimpleDateFormat("d MMM yyyy", Locale.US).format(new Date(createdAt))
                 : "Recent";
         if (isRawPhoto) {
+            if ("JPEG".equalsIgnoreCase(photoAspectLabel)) {
+                return "Captured " + datePart + " · JPEG · Pictures/Erebus";
+            }
+            if (companionPreviewUri != null) {
+                return "Captured " + datePart + " · RAW DNG + JPEG · Pictures/Erebus";
+            }
             return "Captured " + datePart + " · RAW DNG · Pictures/Erebus";
         }
         return "Recorded " + datePart + " · " + getFormatLabel();
@@ -267,7 +273,10 @@ public class VideoEntry implements Cloneable {
     }
 
     public String getGridBadgeText() {
-        if (isRawPhoto) return "DNG";
+        if (isRawPhoto) {
+            if ("JPEG".equalsIgnoreCase(photoAspectLabel)) return "JPG";
+            return companionPreviewUri != null ? "DNG+JPG" : "DNG";
+        }
         String kind = isLogVideo ? "LOG" : "RAW";
         String res = getShortResolutionBadge();
         float fps = getFrameRate();
@@ -285,7 +294,10 @@ public class VideoEntry implements Cloneable {
     }
 
     public String getFormatLabel() {
-        if (isRawPhoto) return "DNG";
+        if (isRawPhoto) {
+            if ("JPEG".equalsIgnoreCase(photoAspectLabel)) return "JPEG";
+            return companionPreviewUri != null ? "DNG + JPEG" : "DNG";
+        }
         if (isLogVideo) {
             String curve = logCurveLabel != null ? logCurveLabel : "LOG";
             String depth = logBitDepth >= 10 ? "10-bit" : "8-bit";

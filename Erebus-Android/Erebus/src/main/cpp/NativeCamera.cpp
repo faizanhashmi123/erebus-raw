@@ -1986,7 +1986,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_HasBurstClipp
     const int whiteLevel = snap->cameraMetadata.getWhiteLevel(ref->metadata);
     const auto& blVec = snap->cameraMetadata.getBlackLevel(ref->metadata);
     const float bl0 = blVec.empty() ? 0.0f : blVec[0];
-    const float clipThresh = bl0 + 0.93f * std::max(1.0f, static_cast<float>(whiteLevel) - bl0);
+    const float clipThresh = bl0 + 0.90f * std::max(1.0f, static_cast<float>(whiteLevel) - bl0);
 
     size_t sampled = 0;
     size_t clipped = 0;
@@ -1999,7 +1999,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_HasBurstClipp
             if (static_cast<float>(row[x]) >= clipThresh) ++clipped;
         }
     }
-    return (sampled > 0 && (static_cast<double>(clipped) / static_cast<double>(sampled)) >= 0.004)
+    return (clipped >= 2 && sampled > 0 && (static_cast<double>(clipped) / static_cast<double>(sampled)) >= 0.0004)
             ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -2128,6 +2128,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
         jint scaleFactor,
         jboolean hdrBracket,
         jint dngFd,
+        jint jpegFd,
         jint screenOrientation,
         jboolean enableCompression,
         jint cropLeft,
@@ -2147,7 +2148,11 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
         jdoubleArray outStatsArr,
         jobject progressListener)
 {
-    if (dngFd < 0) return JNI_FALSE;
+    auto closeBurstFds = [&]() {
+        if (dngFd >= 0) ::close(dngFd);
+        if (jpegFd >= 0) ::close(jpegFd);
+    };
+    if (dngFd < 0 && jpegFd < 0) return JNI_FALSE;
     std::shared_ptr<BurstSnapshotData> snap;
     {
         std::lock_guard<std::mutex> lock(gBurstSnapshotMutex);
@@ -2155,7 +2160,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
         if (it != gBurstSnapshots.end()) snap = it->second;
     }
     if (!snap || snap->frames.empty()) {
-        ::close(dngFd);
+        closeBurstFds();
         return JNI_FALSE;
     }
 
@@ -2224,7 +2229,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
 
         if (!merged.success) {
             releaseJniArrays();
-            ::close(dngFd);
+            closeBurstFds();
             return JNI_FALSE;
         }
 
@@ -2264,49 +2269,126 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
 
         if (onMergeMid) onProg(96);
         const auto tw0 = std::chrono::steady_clock::now();
-        if (merged.isLinearRgb) {
-            motioncam::util::WriteFilteredLinearDngOwned(
-                    merged.outLinearRgb16,
-                    snap->cameraMetadata,
-                    merged.refMetadata,
-                    orient,
-                    enableCompression == JNI_TRUE,
-                    dngFd);
-        } else if (cfg.applyLut && lutPtr && lutSize >= 2) {
-            motioncam::util::DngLutProfileConfig lutCfg;
-            lutCfg.profileName = "Erebus Film LUT";
-            lutCfg.curveMode = cfg.curveMode;
-            lutCfg.monitorAsRec709 = cfg.monitorAsRec709;
-            lutCfg.rec709ToTarget3x3 = cfg.rec709ToTarget3x3;
-            lutCfg.targetToRec7093x3 = cfg.targetToRec7093x3;
-            lutCfg.lutSize = cfg.lutSize;
-            lutCfg.lutRgbData = cfg.lutRgbData;
-            lutCfg.domainMin3 = cfg.domainMin3;
-            lutCfg.domainMax3 = cfg.domainMax3;
-            lutCfg.colorChroma = gColorChroma.load();
-            lutCfg.colorShadow = gColorShadow.load();
-            motioncam::util::WriteDngWithLut(
-                    merged.outBayerU16,
-                    snap->cameraMetadata,
-                    merged.refMetadata,
-                    orient,
-                    enableCompression == JNI_TRUE,
-                    true,
-                    lutCfg,
-                    dngFd);
-            merged.outBayerU16.release();
+        bool writeOk = true;
+
+        if (jpegFd >= 0) {
+            cv::Mat bgr8;
+            if (merged.isLinearRgb && !merged.outLinearRgb16.empty()) {
+                const int w = merged.outLinearRgb16.cols;
+                const int h = merged.outLinearRgb16.rows;
+                cv::Mat unrotBgr(h, w, CV_8UC3);
+                for (int y = 0; y < h; ++y) {
+                    const uint16_t* sRow = merged.outLinearRgb16.ptr<uint16_t>(y);
+                    uint8_t* dRow = unrotBgr.ptr<uint8_t>(y);
+                    for (int x = 0; x < w; ++x) {
+                        for (int c = 0; c < 3; ++c) {
+                            const float lin = static_cast<float>(sRow[x * 3 + c]) / 65535.0f;
+                            const float srgb = (lin <= 0.0031308f)
+                                    ? (12.92f * lin)
+                                    : (1.055f * std::pow(std::max(lin, 1e-6f), 1.0f / 2.4f) - 0.055f);
+                            dRow[x * 3 + (2 - c)] = static_cast<uint8_t>(
+                                    std::max(0.0f, std::min(255.0f, srgb * 255.0f + 0.5f)));
+                        }
+                    }
+                }
+                switch (orient) {
+                    case motioncam::ScreenOrientation::PORTRAIT:
+                        cv::rotate(unrotBgr, bgr8, cv::ROTATE_90_CLOCKWISE);
+                        break;
+                    case motioncam::ScreenOrientation::REVERSE_PORTRAIT:
+                        cv::rotate(unrotBgr, bgr8, cv::ROTATE_90_COUNTERCLOCKWISE);
+                        break;
+                    case motioncam::ScreenOrientation::REVERSE_LANDSCAPE:
+                        cv::rotate(unrotBgr, bgr8, cv::ROTATE_180);
+                        break;
+                    case motioncam::ScreenOrientation::LANDSCAPE:
+                    default:
+                        bgr8 = unrotBgr;
+                        break;
+                }
+            } else if (!merged.outBayerU16.empty()) {
+                bgr8 = motioncam::ImageProcessor::renderFilteredBgrFromBayer16(
+                        merged.outBayerU16,
+                        snap->cameraMetadata,
+                        merged.refMetadata,
+                        orient,
+                        cfg.applyLut ? cfg.curveMode : 0,
+                        cfg.applyLut ? cfg.monitorAsRec709 : false,
+                        cfg.applyLut ? cfg.rec709ToTarget3x3 : nullptr,
+                        cfg.applyLut ? cfg.targetToRec7093x3 : nullptr,
+                        cfg.applyLut ? cfg.lutSize : 0,
+                        cfg.applyLut ? cfg.lutRgbData : nullptr,
+                        cfg.applyLut ? cfg.domainMin3 : nullptr,
+                        cfg.applyLut ? cfg.domainMax3 : nullptr,
+                        cfg.colorChroma,
+                        cfg.colorShadow);
+            }
+            std::vector<uchar> encoded;
+            if (!bgr8.empty() && cv::imencode(".jpg", bgr8, encoded, {cv::IMWRITE_JPEG_QUALITY, 95})) {
+                size_t total = 0;
+                while (total < encoded.size()) {
+                    ssize_t w = ::write(jpegFd, encoded.data() + total, encoded.size() - total);
+                    if (w <= 0) { writeOk = false; break; }
+                    total += static_cast<size_t>(w);
+                }
+            } else {
+                writeOk = false;
+            }
+            ::close(jpegFd);
+        }
+
+        if (dngFd >= 0) {
+            if (merged.isLinearRgb) {
+                motioncam::util::WriteFilteredLinearDngOwned(
+                        merged.outLinearRgb16,
+                        snap->cameraMetadata,
+                        merged.refMetadata,
+                        orient,
+                        enableCompression == JNI_TRUE,
+                        dngFd);
+            } else if (cfg.applyLut && lutPtr && lutSize >= 2) {
+                motioncam::util::DngLutProfileConfig lutCfg;
+                lutCfg.profileName = "Erebus Film LUT";
+                lutCfg.curveMode = cfg.curveMode;
+                lutCfg.monitorAsRec709 = cfg.monitorAsRec709;
+                lutCfg.rec709ToTarget3x3 = cfg.rec709ToTarget3x3;
+                lutCfg.targetToRec7093x3 = cfg.targetToRec7093x3;
+                lutCfg.lutSize = cfg.lutSize;
+                lutCfg.lutRgbData = cfg.lutRgbData;
+                lutCfg.domainMin3 = cfg.domainMin3;
+                lutCfg.domainMax3 = cfg.domainMax3;
+                lutCfg.colorChroma = gColorChroma.load();
+                lutCfg.colorShadow = gColorShadow.load();
+                motioncam::util::WriteDngWithLut(
+                        merged.outBayerU16,
+                        snap->cameraMetadata,
+                        merged.refMetadata,
+                        orient,
+                        enableCompression == JNI_TRUE,
+                        true,
+                        lutCfg,
+                        dngFd);
+                merged.outBayerU16.release();
+            } else {
+                motioncam::util::WriteDng(
+                        merged.outBayerU16,
+                        snap->cameraMetadata,
+                        merged.refMetadata,
+                        orient,
+                        enableCompression == JNI_TRUE,
+                        true,
+                        dngFd);
+                merged.outBayerU16.release();
+            }
         } else {
-            motioncam::util::WriteDng(
-                    merged.outBayerU16,
-                    snap->cameraMetadata,
-                    merged.refMetadata,
-                    orient,
-                    enableCompression == JNI_TRUE,
-                    true,
-                    dngFd);
+            merged.outLinearRgb16.release();
             merged.outBayerU16.release();
         }
         if (onMergeMid) onProg(100);
+        if (!writeOk) {
+            releaseJniArrays();
+            return JNI_FALSE;
+        }
 
         const double writeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
         const double vmHwmMb = readProcStatusVmHwmMb();

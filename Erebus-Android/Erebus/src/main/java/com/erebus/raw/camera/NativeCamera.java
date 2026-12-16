@@ -471,6 +471,7 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
             int scaleFactor,
             boolean hdrBracket,
             int dngFd,
+            int jpegFd,
             NativeCameraBuffer.ScreenOrientation orientation,
             boolean enableCompression,
             int cropLeft,
@@ -492,7 +493,7 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
     {
         if (handle <= 0L) return false;
         return ProcessBurstSnapshotToFd(
-                handle, scaleFactor, hdrBracket, dngFd, orientation.value, enableCompression,
+                handle, scaleFactor, hdrBracket, dngFd, jpegFd, orientation.value, enableCompression,
                 cropLeft, cropTop, cropWidth, cropHeight, burnCrop,
                 applyLut, curveMode, monitorAsRec709, rec709ToTarget3x3, targetToRec7093x3,
                 lutSize, lutRgbData, domainMin3, domainMax3, outStats, listener);
@@ -922,6 +923,7 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
             int scaleFactor,
             boolean hdrBracket,
             int dngFd,
+            int jpegFd,
             int screenOrientation,
             boolean enableCompression,
             int cropLeft,
