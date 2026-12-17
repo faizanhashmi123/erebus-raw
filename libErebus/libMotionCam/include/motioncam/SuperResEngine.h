@@ -63,7 +63,7 @@ namespace motioncam {
         float colorChroma = 1.0f;
         float colorShadow = 0.0f;
         bool hdrBracket = false;
-        /** Phase 3: Use 2-exposure Laplacian pyramid fusion for SDR finishing (false falls back to GuidedLogMap). */
+        /** Phase 3: finish HDR with full-resolution edge-aware (guided filter) tone mapping (false falls back to GuidedLogMap). */
         bool useLaplacianFusion = true;
         /** Optional face bounding boxes [left, top, right, bottom] in normalized active sensor coords [0..1]. */
         std::vector<cv::Vec4f> faceRectsNorm;

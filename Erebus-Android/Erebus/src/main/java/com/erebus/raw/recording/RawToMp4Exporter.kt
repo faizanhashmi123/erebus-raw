@@ -195,9 +195,41 @@ object RawToMp4Exporter {
                     preMux.add(Triple(isVideo, bytes, copy))
                 }
             }
-            fun maybeStartMuxer() {
+
+            val vInfo = MediaCodec.BufferInfo()
+            val aInfo = MediaCodec.BufferInfo()
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            val frameUs = (1_000_000.0 / fps).toLong().coerceAtLeast(8333L)
+            val matrix = Matrix()
+            var encodedVideoIdx = 0L
+
+            var hasAudioStream = hasValidAudio
+            var audioFis: FileInputStream? = null
+            var totalAudioSamples = 0L
+            var sentAudioEos = !hasAudioStream
+            var sawAudioEos = !hasAudioStream
+            val audioBufBytes = ByteArray(4096)
+            val bytesPerSampleFrame = (wavChannels * 2).coerceAtLeast(2)
+
+            if (hasAudioStream && audioPfd != null && audioCodec != null) {
+                Os.lseek(audioPfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
+                val fis = FileInputStream(audioPfd.fileDescriptor)
+                var skipped = 0L
+                while (skipped < wavDataOffset) {
+                    val s = fis.skip(wavDataOffset - skipped)
+                    if (s <= 0) break
+                    skipped += s
+                }
+                audioFis = fis
+            } else {
+                hasAudioStream = false
+                sentAudioEos = true
+                sawAudioEos = true
+            }
+
+            fun maybeStartMuxerSafe() {
                 if (muxerStarted) return
-                val ready = videoTrack >= 0 && (!hasValidAudio || audioTrack >= 0)
+                val ready = videoTrack >= 0 && (!hasAudioStream || audioTrack >= 0)
                 if (ready) {
                     muxer?.start()
                     muxerStarted = true
@@ -209,11 +241,62 @@ object RawToMp4Exporter {
                 }
             }
 
-            val vInfo = MediaCodec.BufferInfo()
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-            val frameUs = (1_000_000.0 / fps).toLong().coerceAtLeast(8333L)
-            val matrix = Matrix()
-            var encodedVideoIdx = 0L
+            fun pumpAudioUpTo(maxPtsUs: Long, eos: Boolean) {
+                val ac = audioCodec ?: return
+                val fis = audioFis ?: return
+                var iterations = 0
+                while (!sawAudioEos && iterations < 256) {
+                    iterations++
+                    var didWork = false
+                    val currentPtsUs = (totalAudioSamples * 1_000_000L) / wavSampleRate.coerceAtLeast(1)
+                    if (!sentAudioEos && (eos || audioTrack < 0 || currentPtsUs <= maxPtsUs)) {
+                        val inIdx = ac.dequeueInputBuffer(if (eos) 5_000L else 0L)
+                        if (inIdx >= 0) {
+                            didWork = true
+                            val ib = ac.getInputBuffer(inIdx)
+                            val n = if (eos && maxPtsUs <= currentPtsUs && currentPtsUs > 0L) -1 else fis.read(audioBufBytes)
+                            if (ib == null || n <= 0) {
+                                ac.queueInputBuffer(inIdx, 0, 0, currentPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sentAudioEos = true
+                            } else {
+                                ib.clear()
+                                val take = n.coerceAtMost(ib.capacity())
+                                ib.put(audioBufBytes, 0, take)
+                                totalAudioSamples += take / bytesPerSampleFrame
+                                ac.queueInputBuffer(inIdx, 0, take, currentPtsUs, 0)
+                            }
+                        }
+                    }
+                    val outIdx = ac.dequeueOutputBuffer(aInfo, if (eos || audioTrack < 0) 5_000L else 0L)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            didWork = true
+                            if (audioTrack < 0) {
+                                audioTrack = muxer?.addTrack(ac.outputFormat) ?: -1
+                                maybeStartMuxerSafe()
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            didWork = true
+                            val ob = ac.getOutputBuffer(outIdx)
+                            if (ob != null && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && aInfo.size > 0) {
+                                writeOrQueue(false, ob, aInfo)
+                            }
+                            ac.releaseOutputBuffer(outIdx, false)
+                            if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                sawAudioEos = true
+                                if (audioTrack < 0) {
+                                    hasAudioStream = false
+                                    maybeStartMuxerSafe()
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if (!didWork && !eos && audioTrack >= 0) break
+                    if (sentAudioEos && outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && !eos && audioTrack >= 0) break
+                }
+            }
 
             fun fixedFpsVideoPts(rawInfo: MediaCodec.BufferInfo): MediaCodec.BufferInfo {
                 // Canvas lock/unlock stamps wall-clock time (~4fps decode speed), whereas the container
@@ -232,7 +315,7 @@ object RawToMp4Exporter {
                         idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (videoTrack < 0) {
                                 videoTrack = muxer?.addTrack(vc.outputFormat) ?: -1
-                                maybeStartMuxer()
+                                maybeStartMuxerSafe()
                             }
                         }
                         idx >= 0 -> {
@@ -257,100 +340,59 @@ object RawToMp4Exporter {
                 }
             }
 
-            for (i in 0 until frameCount) {
-                if (listener.isCancelled()) return false
-                if (i > 0 && !processor.renderRawVideoSessionFrame(sessionHandle, i, downscale, bitmapHolder)) {
-                    continue
+            try {
+                // Prime AAC encoder before the video loop so audioTrack is registered immediately and
+                // MediaMuxer writes video samples directly to disk instead of buffering entire clips in preMux.
+                if (hasAudioStream) {
+                    pumpAudioUpTo(frameUs * 4L, eos = false)
                 }
-                val bmp = reusableBmp ?: continue
-                val canvas: Canvas = inputSurface.lockCanvas(null)
-                try {
-                    canvas.drawColor(Color.BLACK)
-                    matrix.reset()
-                    matrix.postTranslate(-srcRect.exactCenterX(), -srcRect.exactCenterY())
-                    if (rotDeg != 0) {
-                        matrix.postRotate(rotDeg.toFloat())
+
+                for (i in 0 until frameCount) {
+                    if (listener.isCancelled()) return false
+                    if (i > 0 && !processor.renderRawVideoSessionFrame(sessionHandle, i, downscale, bitmapHolder)) {
+                        continue
                     }
-                    val fitScale = minOf(encW.toFloat() / rotW.toFloat(), encH.toFloat() / rotH.toFloat())
-                    matrix.postScale(fitScale, fitScale)
-                    matrix.postTranslate(encW * 0.5f, encH * 0.5f)
-                    if (hasCrop) {
-                        canvas.save()
-                        val dst = Rect(0, 0, encW, encH)
-                        canvas.clipRect(dst)
-                        canvas.drawBitmap(bmp, matrix, paint)
-                        canvas.restore()
-                    } else {
-                        canvas.drawBitmap(bmp, matrix, paint)
+                    val bmp = reusableBmp ?: continue
+                    val canvas: Canvas = inputSurface.lockCanvas(null)
+                    try {
+                        canvas.drawColor(Color.BLACK)
+                        matrix.reset()
+                        matrix.postTranslate(-srcRect.exactCenterX(), -srcRect.exactCenterY())
+                        if (rotDeg != 0) {
+                            matrix.postRotate(rotDeg.toFloat())
+                        }
+                        val fitScale = minOf(encW.toFloat() / rotW.toFloat(), encH.toFloat() / rotH.toFloat())
+                        matrix.postScale(fitScale, fitScale)
+                        matrix.postTranslate(encW * 0.5f, encH * 0.5f)
+                        if (hasCrop) {
+                            canvas.save()
+                            val dst = Rect(0, 0, encW, encH)
+                            canvas.clipRect(dst)
+                            canvas.drawBitmap(bmp, matrix, paint)
+                            canvas.restore()
+                        } else {
+                            canvas.drawBitmap(bmp, matrix, paint)
+                        }
+                    } finally {
+                        inputSurface.unlockCanvasAndPost(canvas)
                     }
-                } finally {
-                    inputSurface.unlockCanvasAndPost(canvas)
+                    drainVideoNormalized(eos = false)
+                    if (hasAudioStream && !sawAudioEos) {
+                        pumpAudioUpTo((i + 1L) * frameUs, eos = false)
+                    }
+
+                    val pct = ((i + 1) * 97) / frameCount
+                    listener.onProgress(pct.coerceIn(0, 98))
                 }
-                drainVideoNormalized(eos = false)
+                drainVideoNormalized(eos = true)
 
-                val pct = ((i + 1) * (if (hasValidAudio) 85 else 98)) / frameCount
-                listener.onProgress(pct.coerceIn(0, 99))
-            }
-            drainVideoNormalized(eos = true)
-
-            // Rewind WAV FD before streaming audio samples from wavDataOffset
-            if (hasValidAudio && audioPfd != null && audioCodec != null) {
-                Os.lseek(audioPfd.fileDescriptor, 0L, OsConstants.SEEK_SET)
-                val ac = audioCodec
-                val aInfo = MediaCodec.BufferInfo()
-                FileInputStream(audioPfd.fileDescriptor).use { fis ->
-                    var skipped = 0L
-                    while (skipped < wavDataOffset) {
-                        val s = fis.skip(wavDataOffset - skipped)
-                        if (s <= 0) break
-                        skipped += s
-                    }
-                    val bufBytes = ByteArray(4096)
-                    val bytesPerSampleFrame = wavChannels * 2
-                    var totalSamples = 0L
-                    var sentEos = false
-                    var sawAudioEos = false
+                if (hasAudioStream && !sawAudioEos) {
                     while (!sawAudioEos && !listener.isCancelled()) {
-                        if (!sentEos) {
-                            val inIdx = ac.dequeueInputBuffer(10_000L)
-                            if (inIdx >= 0) {
-                                val ib = ac.getInputBuffer(inIdx)
-                                val n = fis.read(bufBytes)
-                                if (ib == null || n <= 0) {
-                                    val ptsUs = (totalSamples * 1_000_000L) / wavSampleRate
-                                    ac.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                    sentEos = true
-                                } else {
-                                    ib.clear()
-                                    val take = n.coerceAtMost(ib.capacity())
-                                    ib.put(bufBytes, 0, take)
-                                    val ptsUs = (totalSamples * 1_000_000L) / wavSampleRate
-                                    totalSamples += take / bytesPerSampleFrame
-                                    ac.queueInputBuffer(inIdx, 0, take, ptsUs, 0)
-                                }
-                            }
-                        }
-                        val outIdx = ac.dequeueOutputBuffer(aInfo, 10_000L)
-                        when {
-                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                                if (audioTrack < 0) {
-                                    audioTrack = muxer?.addTrack(ac.outputFormat) ?: -1
-                                    maybeStartMuxer()
-                                }
-                            }
-                            outIdx >= 0 -> {
-                                val ob = ac.getOutputBuffer(outIdx)
-                                if (ob != null && (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && aInfo.size > 0) {
-                                    writeOrQueue(false, ob, aInfo)
-                                }
-                                ac.releaseOutputBuffer(outIdx, false)
-                                if ((aInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                    sawAudioEos = true
-                                }
-                            }
-                        }
+                        pumpAudioUpTo(Long.MAX_VALUE, eos = true)
                     }
                 }
+            } finally {
+                runCatching { audioFis?.close() }
             }
 
             if (muxerStarted) {

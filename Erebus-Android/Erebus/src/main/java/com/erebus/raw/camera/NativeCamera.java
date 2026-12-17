@@ -549,6 +549,10 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
         EndStream();
     }
 
+    public float getAudioLevel() {
+        return GetAudioLevel();
+    }
+
     public void setFrameRate(int frameRate) {
         SetFrameRate(frameRate);
     }
@@ -819,6 +823,7 @@ public class NativeCamera implements Closeable, NativeCameraSessionListener, Nat
     private native boolean StartStreamToFile(int[] videoFds, int audioFd, int audioDeviceId, int numThreads);
     private native boolean StartStreamToFileWithMetadata(int[] videoFds, int audioFd, int audioDeviceId, int numThreads, String extraDataJson);
     private native void EndStream();
+    private native float GetAudioLevel();
 
     private native void PrepareHdrCapture(int iso, long exposure);
     private native boolean CaptureImage(long bufferHandle, int numSaveImages, String settings, String outputPath);

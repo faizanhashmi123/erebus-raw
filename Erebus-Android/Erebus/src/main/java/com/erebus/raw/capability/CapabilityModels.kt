@@ -113,7 +113,12 @@ data class CameraDeviceCapability(
     val surface4kMaxFps: Double = 0.0,
     val isMonochrome: Boolean = false,
     val isDepthOnly: Boolean = false,
-    val hiddenFromLensRow: Boolean = false
+    val hiddenFromLensRow: Boolean = false,
+    val aeCompMin: Int = 0,
+    val aeCompMax: Int = 0,
+    val aeCompStep: Float = 0f,
+    val maxAeRegions: Int = 0,
+    val maxAfRegions: Int = 0
 ) {
     fun supportsRawAtFps(fps: Double): Boolean = rawMaxFps <= 0.0 || rawMaxFps + 0.5 >= fps
 

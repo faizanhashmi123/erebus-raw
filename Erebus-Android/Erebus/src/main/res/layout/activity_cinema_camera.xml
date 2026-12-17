@@ -201,6 +201,22 @@
                 android:layout_marginStart="8dp"
                 android:text="DROP 0"
                 android:visibility="gone" />
+
+            <FrameLayout
+                android:id="@+id/audioLevelBarContainer"
+                android:layout_width="36dp"
+                android:layout_height="6dp"
+                android:layout_marginStart="8dp"
+                android:background="#26262A"
+                android:visibility="gone">
+
+                <View
+                    android:id="@+id/audioLevelBarFill"
+                    android:layout_width="2dp"
+                    android:layout_height="match_parent"
+                    android:layout_gravity="start"
+                    android:background="#4CAF50" />
+            </FrameLayout>
         </LinearLayout>
 
         <Space
@@ -731,6 +747,61 @@
                 android:paddingStart="10dp"
                 android:paddingEnd="10dp"
                 android:text="1x"
+                android:textColor="@color/erebus_text_primary"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- Auto-Exposure Compensation Slider (+/- EV in Auto) -->
+        <LinearLayout
+            android:id="@+id/evCompContainer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="64dp"
+            android:background="@drawable/bg_erebus_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="8dp"
+            android:paddingBottom="6dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/evCompValueText"
+                style="@style/Erebus.Text.Caption"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="48dp"
+                android:text="0.0 EV"
+                android:textColor="@color/erebus_amber"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/evCompSeekBar"
+                android:layout_width="156dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="6dp"
+                android:layout_marginEnd="6dp"
+                android:max="24"
+                android:progress="12"
+                android:progressTint="@color/erebus_amber"
+                android:thumbTint="@color/erebus_amber" />
+
+            <TextView
+                android:id="@+id/evCompResetBtn"
+                style="@style/Erebus.Text.Caption"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="32dp"
+                android:minWidth="40dp"
+                android:background="@drawable/bg_erebus_card"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp"
+                android:text="0 EV"
                 android:textColor="@color/erebus_text_primary"
                 android:visibility="gone" />
         </LinearLayout>

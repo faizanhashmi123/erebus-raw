@@ -47,6 +47,7 @@ import android.provider.Settings as AndroidSettings
 import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.PixelCopy
@@ -295,6 +296,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var zoomScrubActive: Boolean = false
     private var zoomScrubStartY: Float = 0f
     private var zoomScrubStartRatio: Float = 1.0f
+    private var hdrSavedJpegHintShown: Boolean = false
     private var photoTimerRunnable: Runnable? = null
     private lateinit var presetManager: CameraPresetManager
     private var thermalListener: Any? = null
@@ -350,12 +352,19 @@ class CinemaCameraActivity : AppCompatActivity(),
     private lateinit var recordingTimecodeGroup: View
     private lateinit var timecodeText: TextView
     private lateinit var recordRateText: TextView
+    private lateinit var audioLevelBarContainer: View
+    private lateinit var audioLevelBarFill: View
     private lateinit var storageStatusGroup: View
     private lateinit var storageTelemetryTexts: LinearLayout
     private lateinit var recordingZoomContainer: View
     private lateinit var recordingZoomValueText: TextView
     private lateinit var recordingZoomSeekBar: SeekBar
     private lateinit var recordingZoomResetBtn: TextView
+    private lateinit var evCompContainer: View
+    private lateinit var evCompValueText: TextView
+    private lateinit var evCompSeekBar: SeekBar
+    private lateinit var evCompResetBtn: TextView
+    private var evCompBarVisible: Boolean = false
     private lateinit var mediaRemainingText: TextView
     private lateinit var storageIcon: ImageView
     private lateinit var batteryTempText: TextView
@@ -1094,12 +1103,18 @@ class CinemaCameraActivity : AppCompatActivity(),
         recordingTimecodeGroup = findViewById(R.id.recordingTimecodeGroup)
         timecodeText = findViewById(R.id.timecodeText)
         recordRateText = findViewById(R.id.recordRateText)
+        audioLevelBarContainer = findViewById(R.id.audioLevelBarContainer)
+        audioLevelBarFill = findViewById(R.id.audioLevelBarFill)
         storageStatusGroup = findViewById(R.id.storageStatusGroup)
         storageTelemetryTexts = findViewById(R.id.storageTelemetryTexts)
         recordingZoomContainer = findViewById(R.id.recordingZoomContainer)
         recordingZoomValueText = findViewById(R.id.recordingZoomValueText)
         recordingZoomSeekBar = findViewById(R.id.recordingZoomSeekBar)
         recordingZoomResetBtn = findViewById(R.id.recordingZoomResetBtn)
+        evCompContainer = findViewById(R.id.evCompContainer)
+        evCompValueText = findViewById(R.id.evCompValueText)
+        evCompSeekBar = findViewById(R.id.evCompSeekBar)
+        evCompResetBtn = findViewById(R.id.evCompResetBtn)
         mediaRemainingText = findViewById(R.id.mediaRemainingText)
         storageIcon = findViewById(R.id.storageIcon)
         batteryTempText = findViewById(R.id.batteryTempText)
@@ -1278,6 +1293,33 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState = uiState.copy(zoomRatio = 1.0f)
             soundFx.playTick(recordingZoomResetBtn)
             pushGlMonitoringState()
+            renderState()
+        }
+
+        evCompSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val (minStep, maxStep, stepEv) = currentAeCompBounds()
+                val newSteps = (minStep + progress).coerceIn(minStep, maxStep)
+                if (newSteps == uiState.exposureCompSteps) return
+                uiState = uiState.copy(autoExposure = true, exposureCompSteps = newSteps)
+                evCompValueText.text = formatEvLabel(newSteps, stepEv)
+                evCompResetBtn.visibility = if (newSteps != 0) View.VISIBLE else View.GONE
+                syncCinemaSnapshotToNative(uiState)
+                renderState()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                mainHandler.removeCallbacks(hideEvCompRunnable)
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                scheduleHideEvComp()
+            }
+        })
+        evCompResetBtn.setOnClickListener {
+            uiState = uiState.copy(autoExposure = true, exposureCompSteps = 0)
+            soundFx.playTick(evCompResetBtn)
+            syncCinemaSnapshotToNative(uiState)
+            scheduleHideEvComp()
             renderState()
         }
 
@@ -2639,10 +2681,30 @@ class CinemaCameraActivity : AppCompatActivity(),
             ParameterTile.EI -> {
                 val cam = capabilityReport?.cameras?.firstOrNull { it.cameraId == uiState.cameraId }
                 val steps = ExposureMath.generateIsoSteps((cam?.isoMin ?: 100).coerceAtLeast(1), (cam?.isoMax ?: 6400).coerceAtLeast(100))
+                val (minEvStep, maxEvStep, evStepSize) = currentAeCompBounds()
                 dialTitleText.text = "Exposure Index"
                 dialValueText.text = "${uiState.eiIso}"
-                dialSubText.text = ExposureMath.formatShutterSpeed(uiState.exposureNs)
+                dialSubText.text = if (uiState.autoExposure && uiState.exposureCompSteps != 0) {
+                    "${ExposureMath.formatShutterSpeed(uiState.exposureNs)} · ${formatEvLabel(uiState.exposureCompSteps, evStepSize)}"
+                } else {
+                    ExposureMath.formatShutterSpeed(uiState.exposureNs)
+                }
                 dialAutoBtn.visibility = View.VISIBLE
+                if (uiState.autoExposure && maxEvStep > minEvStep) {
+                    dialPresetsScroll.visibility = View.VISIBLE
+                    val evPresets = listOf(-2.0f, -1.0f, 0.0f, 1.0f, 2.0f)
+                    for (ev in evPresets) {
+                        val stepTarget = (ev / evStepSize).roundToInt().coerceIn(minEvStep, maxEvStep)
+                        val selected = uiState.exposureCompSteps == stepTarget
+                        val label = if (abs(ev) < 0.05f) "0 EV" else String.format(Locale.US, "%+.0f EV", ev)
+                        addPresetPill(label, selected) {
+                            uiState = uiState.copy(autoExposure = true, exposureCompSteps = stepTarget)
+                            syncCinemaSnapshotToNative(uiState)
+                            renderState()
+                            populateDialSheet(ParameterTile.EI)
+                        }
+                    }
+                }
                 updateDialStateAndResetUi(ParameterTile.EI)
                 val stops = steps.mapIndexed { idx, iso ->
                     RulerDialView.TickStop(iso.toString(), iso.toString(), idx % 2 == 0 || iso == uiState.eiIso || steps.size <= 10)
@@ -3580,10 +3642,11 @@ class CinemaCameraActivity : AppCompatActivity(),
             focusForVideo = state.captureMode != CaptureMode.RAW_PHOTO,
             aeLocked = state.aeLocked,
             oisEnabled = state.oisEnabled,
-            exposureCompSteps = 0,
+            exposureCompSteps = state.exposureCompSteps,
             screenOrientationCode = currentScreenOrientation().value,
             focusRegionNormX = focusNormX,
-            focusRegionNormY = focusNormY
+            focusRegionNormY = focusNormY,
+            tapRegionCwRotationDeg = currentEffectiveRotationDeg(state)
         )
     }
 
@@ -3600,7 +3663,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             focusDiopters = state.focusDistanceDiopters,
             oisEnabled = state.oisEnabled,
             aeLocked = state.aeLocked,
-            awbLocked = forceAwbLock ?: (!state.autoWb || state.isRecording)
+            awbLocked = forceAwbLock ?: (!state.autoWb || state.isRecording),
+            exposureCompSteps = state.exposureCompSteps
         )
     }
 
@@ -3675,13 +3739,23 @@ class CinemaCameraActivity : AppCompatActivity(),
         focusNormX = nx
         focusNormY = ny
 
-        if (!uiState.afLocked && uiState.autoFocus) {
+        val canAf = !uiState.afLocked && uiState.autoFocus
+        val canAe = uiState.autoExposure && !uiState.aeLocked
+        if (canAf || canAe) {
             runCatching {
-                val pt = PointF(nx, ny)
+                val (sx, sy) = CameraOrientationMath.viewfinderTapToSensorUv(
+                    nx, ny, currentEffectiveRotationDeg(uiState)
+                )
+                val pt = PointF(sx, sy)
                 nativeCamera?.setFocusPoint(pt, pt)
                 nativeCamera?.activateCameraSettings()
             }
             hardwareCameraController?.updateControls(buildCameraControlParams(uiState))
+        }
+        if (uiState.autoExposure && !uiState.isRecording) {
+            evCompBarVisible = true
+            scheduleHideEvComp()
+            renderState()
         }
 
         focusReticleView.visibility = View.VISIBLE
@@ -3697,6 +3771,30 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private val hideReticleRunnable = Runnable {
         focusReticleView.visibility = View.GONE
+    }
+
+    private val hideEvCompRunnable = Runnable {
+        evCompBarVisible = false
+        evCompContainer.visibility = View.GONE
+    }
+
+    private fun scheduleHideEvComp() {
+        mainHandler.removeCallbacks(hideEvCompRunnable)
+        mainHandler.postDelayed(hideEvCompRunnable, 4500L)
+    }
+
+    private fun currentAeCompBounds(): Triple<Int, Int, Float> {
+        val camCap = currentCameraCapability()
+        return if (camCap != null && camCap.aeCompMax > camCap.aeCompMin) {
+            Triple(camCap.aeCompMin, camCap.aeCompMax, camCap.aeCompStep.takeIf { it > 0f } ?: (1f / 3f))
+        } else {
+            Triple(-12, 12, 1f / 6f)
+        }
+    }
+
+    private fun formatEvLabel(steps: Int, stepEv: Float): String {
+        val ev = steps * stepEv
+        return if (abs(ev) < 0.04f) "0.0 EV" else String.format(Locale.US, "%+.1f EV", ev)
     }
 
     private fun applyViewportMagnification() {
@@ -5010,25 +5108,6 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         val clipsDir = getExternalFilesDir("clips") ?: filesDir
         clipsDir.mkdirs()
-        val check = PreRecordChecker.runLiveCheck(
-            context = this,
-            storageDir = clipsDir,
-            width = uiState.width,
-            height = uiState.height,
-            bitsPerPixel = 1,
-            fps = uiState.fps,
-            compressionFactor = 0.25,
-            safTreeUri = safTreeUri
-        )
-        if (check.status == CheckStatus.BLOCKED) {
-            val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
-            ErebusLogger.w(TAG, "NORMAL video blocked: $msg")
-            showBanner(msg)
-            return
-        }
-
-        val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
-        currentClipName = clipPrefix
 
         val effectiveRot = currentEffectiveRotationDeg()
         val (srcW, srcH, encRotForNamer) = if (uiState.burnCropIntoExport && uiState.cropPreset != CropPreset.FULL) {
@@ -5045,6 +5124,34 @@ class CinemaCameraActivity : AppCompatActivity(),
             encoderMaxHeight = encCap.h264MaxHeight.coerceAtLeast(1080),
             targetLongEdge = uiState.normalVideoResolution.targetLongEdge
         )
+
+        val normalBpsOverride = LogVideoRecorder.estimateEncodedBytesPerSecond(
+            w = encW,
+            h = encH,
+            fps = uiState.fps,
+            requestedBitrateMbps = uiState.logVideoBitrate.mbps,
+            includeAudio = uiState.recordAudio
+        )
+        val check = PreRecordChecker.runLiveCheck(
+            context = this,
+            storageDir = clipsDir,
+            width = uiState.width,
+            height = uiState.height,
+            bitsPerPixel = 1,
+            fps = uiState.fps,
+            compressionFactor = 0.25,
+            safTreeUri = safTreeUri,
+            bytesPerSecondOverride = normalBpsOverride
+        )
+        if (check.status == CheckStatus.BLOCKED) {
+            val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
+            ErebusLogger.w(TAG, "NORMAL video blocked: $msg")
+            showBanner(msg)
+            return
+        }
+
+        val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
+        currentClipName = clipPrefix
 
         var pendingPfd: ParcelFileDescriptor? = null
         var safDoc: DocumentFile? = null
@@ -5231,26 +5338,6 @@ class CinemaCameraActivity : AppCompatActivity(),
         val clipsDir = getExternalFilesDir("clips") ?: File(filesDir, "clips")
         if (!clipsDir.exists()) clipsDir.mkdirs()
 
-        val check = PreRecordChecker.runLiveCheck(
-            context = this,
-            storageDir = clipsDir,
-            width = uiState.width,
-            height = uiState.height,
-            bitsPerPixel = if (reqBitDepth >= 10) 2 else 1,
-            fps = uiState.fps,
-            compressionFactor = 0.25,
-            safTreeUri = safTreeUri
-        )
-        if (check.status == CheckStatus.BLOCKED) {
-            val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
-            ErebusLogger.w(TAG, "LOG VIDEO blocked: $msg")
-            showBanner(msg)
-            return
-        }
-
-        val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
-        currentClipName = clipPrefix
-
         val maxEncW = if (reqBitDepth >= 10 || reqCodec == LogVideoCodec.HEVC_MAIN10 || reqCodec == LogVideoCodec.HEVC_8) {
             encCap.hevcMaxWidth
         } else {
@@ -5282,6 +5369,34 @@ class CinemaCameraActivity : AppCompatActivity(),
             encoderMaxHeight = maxEncH,
             targetLongEdge = targetEdge
         )
+
+        val logBpsOverride = LogVideoRecorder.estimateEncodedBytesPerSecond(
+            w = encW,
+            h = encH,
+            fps = uiState.fps,
+            requestedBitrateMbps = uiState.logVideoBitrate.mbps,
+            includeAudio = uiState.recordAudio
+        )
+        val check = PreRecordChecker.runLiveCheck(
+            context = this,
+            storageDir = clipsDir,
+            width = uiState.width,
+            height = uiState.height,
+            bitsPerPixel = if (reqBitDepth >= 10) 2 else 1,
+            fps = uiState.fps,
+            compressionFactor = 0.25,
+            safTreeUri = safTreeUri,
+            bytesPerSecondOverride = logBpsOverride
+        )
+        if (check.status == CheckStatus.BLOCKED) {
+            val msg = check.blockers.firstOrNull() ?: "Recording blocked by pre-record check"
+            ErebusLogger.w(TAG, "LOG VIDEO blocked: $msg")
+            showBanner(msg)
+            return
+        }
+
+        val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
+        currentClipName = clipPrefix
 
         var pendingPfd: ParcelFileDescriptor? = null
         var safDoc: DocumentFile? = null
@@ -5630,6 +5745,21 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    /**
+     * Camera2 applies new settings a few frames late, so a fixed sleep can capture the old exposure.
+     * Waits until capture results report the requested exposure (within 25%).
+     */
+    private fun awaitSensorExposure(expNs: Long, iso: Int, timeoutMs: Long = 700L): Boolean {
+        val wanted = expNs.toDouble() * iso
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        while (android.os.SystemClock.elapsedRealtime() < deadline) {
+            val got = latestMeteredExpNs.toDouble() * latestMeteredIso
+            if (kotlin.math.abs(got / wanted - 1.0) < 0.25) return true
+            Thread.sleep(8L)
+        }
+        return false
+    }
+
     private fun executeMultiFrameSuperResBurst(cam: NativeCamera) {
         val resMode = uiState.photoResolutionMode
         val scaleFactor = if (resMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
@@ -5771,7 +5901,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                 val darkIso = kotlin.math.round(targetDarkProd / darkExp.coerceAtLeast(1L).toDouble())
                     .toInt().coerceIn(minIso, anchorIso)
                 val targetBrightProd = anchorProd * 5.6
-                val brightExpCap = maxOf(anchorExp, 45_000_000L).coerceAtMost(maxExp)
+                // The repeating request cannot expose longer than one frame (1/30 s), so compute ISO for that.
+                val brightExpCap = maxOf(anchorExp, 33_333_333L).coerceAtMost(maxExp)
                 val brightExp = (anchorExp * 5L).coerceAtMost(brightExpCap).coerceAtLeast(minExp)
                 val brightIso = kotlin.math.round(targetBrightProd / brightExp.coerceAtLeast(1L).toDouble())
                     .toInt().coerceIn(minIso, maxIso)
@@ -5791,8 +5922,15 @@ class CinemaCameraActivity : AppCompatActivity(),
                     } else {
                         hardwareCameraController?.updateControls(tierCtrl)
                     }
-                    val settleMs = maxOf(95L, (tExp / 1_000_000L) * 2L + 35L).coerceAtMost(150L)
-                    Thread.sleep(settleMs)
+                    if (uiState.useFakeCamera) {
+                        Thread.sleep(95L)
+                    } else {
+                        val frameNs = (1_000_000_000.0 / burstFps).toLong()
+                        if (!awaitSensorExposure(minOf(tExp, frameNs), tIso)) {
+                            ErebusLogger.w(TAG, "HDR tier exposure not confirmed: exp=$tExp iso=$tIso")
+                        }
+                        Thread.sleep(70L) // let frames taken with the old settings drain
+                    }
                     val h = runCatching {
                         cam.captureBurstSnapshot(tCount, maxOf(3500, tCount * 160 + 2000)) { c, _ ->
                             postToMainIfAlive {
@@ -5846,6 +5984,12 @@ class CinemaCameraActivity : AppCompatActivity(),
                 return@runInBackground
             }
 
+            val effectiveOutFormat = uiState.effectiveBurstOutputFormat(hdrBracket)
+            if (hdrBracket && uiState.photoOutputFormat == PhotoOutputFormat.RAW && !hdrSavedJpegHintShown) {
+                hdrSavedJpegHintShown = true
+                postToMainIfAlive { showBanner("HDR saves RAW + JPEG") }
+            }
+
             enqueueBurstMergeJob(
                 burstHandle = burstHandle,
                 scaleFactor = scaleFactor,
@@ -5860,7 +6004,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 burnCrop = burnCrop,
                 applyFilmFilter = applyFilmFilter,
                 filterSpec = filterSpec,
-                outFormat = uiState.photoOutputFormat,
+                outFormat = effectiveOutFormat,
                 keepBurstFrames = keepSourceFrames
             )
         }
@@ -6080,7 +6224,24 @@ class CinemaCameraActivity : AppCompatActivity(),
             if (!targetName.isNullOrBlank()) {
                 if (pendingLocal != null && pendingLocal.exists()) {
                     val dst = File(pendingLocal.parentFile, targetName)
-                    runCatching { pendingLocal.renameTo(dst) }
+                    val renamed = runCatching { pendingLocal.renameTo(dst) }.getOrDefault(false)
+                    val publishSrc = if (renamed && dst.exists()) dst else pendingLocal
+                    // Copy off the main thread into Movies/Erebus so Gallery & Google Photos show it immediately;
+                    // never delete the local copy until MediaStore publish succeeds.
+                    runInBackground {
+                        val publishedUri = PhotoMediaStoreHelper.publishVideoFileToMoviesErebus(
+                            applicationContext,
+                            publishSrc,
+                            targetName
+                        )
+                        if (publishedUri != null) {
+                            runCatching { publishSrc.delete() }
+                            ErebusLogger.i(TAG, "Published MP4 to MediaStore Movies/Erebus: $publishedUri")
+                            refreshLastClipThumbnail()
+                        } else {
+                            ErebusLogger.w(TAG, "MediaStore MP4 publish failed; kept local file ${publishSrc.absolutePath}")
+                        }
+                    }
                 } else if (pendingSaf != null) {
                     runCatching { pendingSaf.renameTo(targetName) }
                 }
@@ -6099,7 +6260,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState = uiState.copy(
                 isRecording = false,
                 activeRecordingMode = null,
-                recordedFrames = encCount
+                recordedFrames = encCount,
+                audioLevelNorm = 0f
             )
         } else {
             runCatching {
@@ -6112,7 +6274,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 TAG,
                 "REC STOP ${currentClipName ?: ""} ($reason) frames=${uiState.recordedFrames} dropped=${uiState.droppedFrames} fps=${uiState.writtenFps} imuSamples=$imuSamples"
             )
-            uiState = uiState.copy(isRecording = false, activeRecordingMode = null)
+            uiState = uiState.copy(isRecording = false, activeRecordingMode = null, audioLevelNorm = 0f)
         }
         rawRecordingLocalFile = null
         rawRecordingSafDoc = null
@@ -6190,12 +6352,14 @@ class CinemaCameraActivity : AppCompatActivity(),
             val elapsedSec = ((System.currentTimeMillis() - recordStartWallMs) / 1000.0).coerceAtLeast(0.25)
             val measuredFps = (encFrames / elapsedSec).toFloat()
             val bytes = (logVideoPendingFile?.length() ?: logVideoSafDoc?.length() ?: 0L).coerceAtLeast(0L)
+            val audioLvl = if (uiState.recordAudio) (logVideoRecorder?.currentAudioLevel() ?: 0f).coerceIn(0f, 1f) else 0f
             uiState = uiState.copy(
                 recordedFrames = encFrames,
                 writtenFps = measuredFps,
                 droppedFrames = droppedLog,
                 bufferFillRatio = 0f,
-                recordingBytesWritten = bytes
+                recordingBytesWritten = bytes,
+                audioLevelNorm = audioLvl
             )
             renderState()
             if (logVideoRecorder?.hasWriteError() == true && uiState.isRecording) {
@@ -6212,12 +6376,14 @@ class CinemaCameraActivity : AppCompatActivity(),
                 (elapsedSec * ExposureMath.exactFpsValue(uiState.fps)).toLong()
             }
             val rawBytes = (rawRecordingLocalFile?.length() ?: rawRecordingSafDoc?.length() ?: 0L).coerceAtLeast(0L)
+            val audioLvl = if (uiState.recordAudio) runCatching { nativeCamera?.audioLevel ?: 0f }.getOrDefault(0f).coerceIn(0f, 1f) else 0f
             uiState = uiState.copy(
                 recordedFrames = approxFrames,
                 writtenFps = stats.fps,
                 droppedFrames = stats.droppedFrames,
                 bufferFillRatio = stats.memoryUse,
-                recordingBytesWritten = rawBytes
+                recordingBytesWritten = rawBytes,
+                audioLevelNorm = audioLvl
             )
             renderState()
             if (stats.writeError && uiState.isRecording) {
@@ -6241,6 +6407,63 @@ class CinemaCameraActivity : AppCompatActivity(),
         val fpsSnapshot = uiState.fps
         val compSnapshot = if (uiState.losslessCompression) 0.55 else 1.0
         val activeSafTree = safTreeUri
+        val modeSnapshot = uiState.captureMode
+        val bitrateMbpsSnapshot = uiState.logVideoBitrate.mbps
+        val audioSnapshot = uiState.recordAudio
+        val encCapSnapshot = capabilityReport?.featureGate?.logVideoEncoder
+        val normalResSnapshot = uiState.normalVideoResolution
+        val logResSnapshot = uiState.logVideoResolution
+        val logCodecSnapshot = uiState.logVideoCodec
+        val logBitDepthSnapshot = uiState.logVideoBitDepth
+        val cropSnapshot = uiState.cropPreset
+        val burnCropSnapshot = uiState.burnCropIntoExport
+        val effRotSnapshot = currentEffectiveRotationDeg()
+
+        val bpsOverride: Double? = when (modeSnapshot) {
+            CaptureMode.NORMAL, CaptureMode.LOG_VIDEO -> {
+                val (srcW, srcH, encRotForNamer) = if (burnCropSnapshot && cropSnapshot != CropPreset.FULL) {
+                    val (cw, ch) = CropGeometry.computeDisplayedCropDimensions(widthSnapshot, heightSnapshot, effRotSnapshot, cropSnapshot)
+                    Triple(cw, ch, 0)
+                } else {
+                    Triple(widthSnapshot, heightSnapshot, effRotSnapshot)
+                }
+                val isNormal = modeSnapshot == CaptureMode.NORMAL
+                val targetEdge = if (isNormal) {
+                    normalResSnapshot.targetLongEdge
+                } else if (logResSnapshot == LogVideoResolution.FULL_SENSOR) {
+                    maxOf(srcW, srcH)
+                } else {
+                    logResSnapshot.targetLongEdge
+                }
+                val maxW = if (isNormal || (logBitDepthSnapshot < 10 && logCodecSnapshot != LogVideoCodec.HEVC_MAIN10 && logCodecSnapshot != LogVideoCodec.HEVC_8)) {
+                    (encCapSnapshot?.h264MaxWidth ?: 3840).coerceAtLeast(1920)
+                } else {
+                    (encCapSnapshot?.hevcMaxWidth ?: 3840).coerceAtLeast(1920)
+                }
+                val maxH = if (isNormal || (logBitDepthSnapshot < 10 && logCodecSnapshot != LogVideoCodec.HEVC_MAIN10 && logCodecSnapshot != LogVideoCodec.HEVC_8)) {
+                    (encCapSnapshot?.h264MaxHeight ?: 2160).coerceAtLeast(1080)
+                } else {
+                    (encCapSnapshot?.hevcMaxHeight ?: 2160).coerceAtLeast(1080)
+                }
+                val (encW, encH) = LogVideoNamer.chooseEncodeDimensions(
+                    sensorWidth = srcW,
+                    sensorHeight = srcH,
+                    effectiveRotationDeg = encRotForNamer,
+                    encoderMaxWidth = maxW,
+                    encoderMaxHeight = maxH,
+                    targetLongEdge = targetEdge
+                )
+                LogVideoRecorder.estimateEncodedBytesPerSecond(
+                    w = encW,
+                    h = encH,
+                    fps = fpsSnapshot,
+                    requestedBitrateMbps = bitrateMbpsSnapshot,
+                    includeAudio = audioSnapshot
+                )
+            }
+            else -> null
+        }
+
         runInBackground {
             val check = PreRecordChecker.runLiveCheck(
                 context = this,
@@ -6251,7 +6474,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                 fps = fpsSnapshot,
                 compressionFactor = compSnapshot,
                 runWriteBenchmark = runDiskBenchmark,
-                safTreeUri = activeSafTree
+                safTreeUri = activeSafTree,
+                bytesPerSecondOverride = bpsOverride
             )
             postToMainIfAlive {
                 uiState = uiState.copy(
@@ -6629,6 +6853,29 @@ class CinemaCameraActivity : AppCompatActivity(),
             val clipsDir = getExternalFilesDir("clips") ?: File(filesDir, "clips")
             val latestMp4 = clipsDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") && !f.name.endsWith("_LOG_PENDING.mp4") }
                 ?.maxByOrNull { it.lastModified() }
+            val latestVideoMs = runCatching {
+                var bestUri: Uri? = null
+                var bestDate = 0L
+                val relSel = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+                } else {
+                    "${MediaStore.Video.Media.DISPLAY_NAME} LIKE ?"
+                }
+                val relArg = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) "%Erebus%" else "%.mp4"
+                contentResolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.Video.Media._ID, MediaStore.Video.Media.DATE_MODIFIED),
+                    relSel,
+                    arrayOf(relArg),
+                    "${MediaStore.Video.Media.DATE_MODIFIED} DESC"
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        bestDate = c.getLong(1) * 1000L
+                        bestUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, c.getLong(0))
+                    }
+                }
+                bestUri to bestDate
+            }.getOrDefault(null to 0L)
             val latestPhotoMs = runCatching {
                 var bestUri: Uri? = null
                 var bestDate = 0L
@@ -6647,10 +6894,19 @@ class CinemaCameraActivity : AppCompatActivity(),
                 bestUri to bestDate
             }.getOrDefault(null to 0L)
 
-            if (latestMp4 != null && latestMp4.lastModified() >= latestPhotoMs.second) {
+            val localMp4Ms = latestMp4?.lastModified() ?: 0L
+            if (latestMp4 != null && localMp4Ms >= latestPhotoMs.second && localMp4Ms >= latestVideoMs.second) {
                 val mmr = MediaMetadataRetriever()
                 runCatching {
                     mmr.setDataSource(latestMp4.absolutePath)
+                    loadedThumb = mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+                runCatching { mmr.release() }
+            }
+            if (loadedThumb == null && latestVideoMs.first != null && latestVideoMs.second >= latestPhotoMs.second) {
+                val mmr = MediaMetadataRetriever()
+                runCatching {
+                    mmr.setDataSource(this, latestVideoMs.first!!)
                     loadedThumb = mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 }
                 runCatching { mmr.release() }
@@ -6709,6 +6965,20 @@ class CinemaCameraActivity : AppCompatActivity(),
             recordingZoomSeekBar.progress = wantProgress
         }
         recordingZoomResetBtn.visibility = if (uiState.zoomRatio > 1.02f) View.VISIBLE else View.GONE
+
+        val showEvComp = !clean && evCompBarVisible && uiState.autoExposure &&
+            !uiState.isRecording && uiState.homeSheetKind == HomeSheetKind.NONE
+        evCompContainer.visibility = if (showEvComp) View.VISIBLE else View.GONE
+        if (showEvComp) {
+            val (minStep, maxStep, stepEv) = currentAeCompBounds()
+            val span = (maxStep - minStep).coerceAtLeast(1)
+            val clamped = uiState.exposureCompSteps.coerceIn(minStep, maxStep)
+            if (evCompSeekBar.max != span) evCompSeekBar.max = span
+            val wantEvProg = clamped - minStep
+            if (evCompSeekBar.progress != wantEvProg) evCompSeekBar.progress = wantEvProg
+            evCompValueText.text = formatEvLabel(clamped, stepEv)
+            evCompResetBtn.visibility = if (clamped != 0) View.VISIBLE else View.GONE
+        }
 
         firstStartLoadingGroup.visibility = if (uiState.cameraStarting && uiState.cameraFailedMessage == null && blurredHoldImageView.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         cameraFailedOverlay.visibility = if (!uiState.cameraFailedMessage.isNullOrBlank()) {
@@ -6796,6 +7066,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState.recStartTimecodeFrames
         )
         recordRateText.visibility = if (uiState.isRecording) View.VISIBLE else View.GONE
+        audioLevelBarContainer.visibility = if (uiState.isRecording && uiState.recordAudio) View.VISIBLE else View.GONE
         if (uiState.isRecording) {
             val fpsShown = if (uiState.writtenFps > 0.1f) uiState.writtenFps else uiState.fps.toFloat()
             recordRateText.text = String.format(
@@ -6811,6 +7082,22 @@ class CinemaCameraActivity : AppCompatActivity(),
                     if (uiState.droppedFrames > 0) R.color.erebus_red else R.color.erebus_text_primary
                 )
             )
+            if (uiState.recordAudio) {
+                val trackPx = audioLevelBarContainer.width.takeIf { it > 0 }
+                    ?: (36f * resources.displayMetrics.density).roundToInt()
+                val fillPx = (trackPx * uiState.audioLevelNorm.coerceIn(0f, 1f)).roundToInt().coerceAtLeast(2)
+                val lp = audioLevelBarFill.layoutParams
+                if (lp.width != fillPx) {
+                    lp.width = fillPx
+                    audioLevelBarFill.layoutParams = lp
+                }
+                val barColor = when {
+                    uiState.audioLevelNorm > 0.92f -> ContextCompat.getColor(this, R.color.erebus_red)
+                    uiState.audioLevelNorm > 0.75f -> ContextCompat.getColor(this, R.color.erebus_amber)
+                    else -> Color.parseColor("#4CAF50")
+                }
+                audioLevelBarFill.setBackgroundColor(barColor)
+            }
         }
 
         recBorderOverlay.visibility = View.GONE
@@ -6980,6 +7267,28 @@ class CinemaCameraActivity : AppCompatActivity(),
     override fun onCameraHdrImageCaptureCompleted() {}
     override fun onMemoryAdjusting() {}
     override fun onMemoryStable() {}
+
+    // Hardware volume keys act as shutter/record trigger (ignore long-press repeats)
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            !uiState.menuOpen
+        ) {
+            if (event?.repeatCount == 0) {
+                recordBtn.performClick()
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
+            !uiState.menuOpen
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
 
     // NativeCamera.CameraRawPreviewListener
     override fun onRawPreviewCreated(bitmap: Bitmap?) {}

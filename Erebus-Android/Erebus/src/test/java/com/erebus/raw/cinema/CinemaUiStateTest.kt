@@ -324,4 +324,40 @@ class CinemaUiStateTest {
         // LOG VIDEO still retains all 12 curves
         assertEquals(PreviewCurve.entries.size, DynamicCapabilityResolver.availableCurvesFor(CaptureMode.LOG_VIDEO).size)
     }
+
+    @Test
+    fun tapToSensorCoordinatesInvertClockwiseDisplayRotation() {
+        // Portrait 90 deg CW: top-center of screen (0.5, 0.1) maps to left edge of sensor (0.1, 0.5)
+        val p90 = CameraOrientationMath.viewfinderTapToSensorUv(0.5f, 0.1f, 90)
+        assertEquals(0.1f, p90.first, 1e-4f)
+        assertEquals(0.5f, p90.second, 1e-4f)
+
+        // Landscape 0 deg: unchanged
+        val p0 = CameraOrientationMath.viewfinderTapToSensorUv(0.25f, 0.75f, 0)
+        assertEquals(0.25f, p0.first, 1e-4f)
+        assertEquals(0.75f, p0.second, 1e-4f)
+
+        // Reverse landscape 180 deg: both axes flip
+        val p180 = CameraOrientationMath.viewfinderTapToSensorUv(0.2f, 0.3f, 180)
+        assertEquals(0.8f, p180.first, 1e-4f)
+        assertEquals(0.7f, p180.second, 1e-4f)
+
+        // Reverse portrait 270 deg
+        val p270 = CameraOrientationMath.viewfinderTapToSensorUv(0.25f, 0.2f, 270)
+        assertEquals(0.8f, p270.first, 1e-4f)
+        assertEquals(0.25f, p270.second, 1e-4f)
+    }
+
+    @Test
+    fun hdrBurstUpgradesRawOnlyToRawAndJpegWhilePreservingOtherFormats() {
+        val rawState = CinemaUiState(photoOutputFormat = PhotoOutputFormat.RAW)
+        assertEquals(PhotoOutputFormat.RAW, rawState.effectiveBurstOutputFormat(hdrBracket = false))
+        assertEquals(PhotoOutputFormat.RAW_AND_JPEG, rawState.effectiveBurstOutputFormat(hdrBracket = true))
+
+        val jpgState = CinemaUiState(photoOutputFormat = PhotoOutputFormat.JPEG)
+        assertEquals(PhotoOutputFormat.JPEG, jpgState.effectiveBurstOutputFormat(hdrBracket = true))
+
+        val bothState = CinemaUiState(photoOutputFormat = PhotoOutputFormat.RAW_AND_JPEG)
+        assertEquals(PhotoOutputFormat.RAW_AND_JPEG, bothState.effectiveBurstOutputFormat(hdrBracket = true))
+    }
 }

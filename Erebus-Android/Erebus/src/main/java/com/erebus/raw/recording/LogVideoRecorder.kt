@@ -46,6 +46,28 @@ class LogVideoRecorder {
         private const val AUDIO_SAMPLE_RATE = 48_000
         private const val AUDIO_CHANNEL_COUNT = 2
         private const val AUDIO_BITRATE = 192_000
+
+        fun computeTargetBitrate(w: Int, h: Int, fps: Double): Int {
+            val pixelsPerSec = w.toDouble() * h.toDouble() * fps.coerceIn(24.0, 120.0)
+            // High-grade ~0.35 bits per pixel compressed log target, clamped cleanly between 15 and 100 Mbps
+            return (pixelsPerSec * 0.35).toInt().coerceIn(15_000_000, 100_000_000)
+        }
+
+        fun estimateEncodedBytesPerSecond(
+            w: Int,
+            h: Int,
+            fps: Double,
+            requestedBitrateMbps: Int,
+            includeAudio: Boolean
+        ): Double {
+            val videoBps = if (requestedBitrateMbps > 0) {
+                requestedBitrateMbps.toDouble() * 1_000_000.0
+            } else {
+                computeTargetBitrate(w, h, fps).toDouble()
+            }
+            val audioBps = if (includeAudio) AUDIO_BITRATE.toDouble() else 0.0
+            return (videoBps + audioBps) / 8.0
+        }
     }
 
     data class StartResult(
@@ -83,6 +105,8 @@ class LogVideoRecorder {
     private val submittedFrames = AtomicLong(0L)
     private val droppedFramesCount = AtomicLong(0L)
     private val writeError = AtomicBoolean(false)
+    @Volatile
+    private var peakAudioLevelNorm: Float = 0f
     @Volatile
     private var lastSubmittedWallNs = 0L
     @Volatile
@@ -442,6 +466,16 @@ class LogVideoRecorder {
             while (running.get()) {
                 val readBytes = rec.read(readBuf, 0, readBuf.size)
                 if (readBytes <= 0) continue
+                var maxAbs = 0
+                var bi = 0
+                while (bi + 1 < readBytes) {
+                    val sample = ((readBuf[bi + 1].toInt() shl 8) or (readBuf[bi].toInt() and 0xFF)).toShort().toInt()
+                    val mag = if (sample < 0) -sample else sample
+                    if (mag > maxAbs) maxAbs = mag
+                    bi += 2
+                }
+                val inst = kotlin.math.sqrt((maxAbs / 32768f).coerceIn(0f, 1f))
+                peakAudioLevelNorm = maxOf(inst, peakAudioLevelNorm * 0.72f)
                 val inIdx = codec.dequeueInputBuffer(10_000L)
                 if (inIdx >= 0) {
                     val buf = codec.getInputBuffer(inIdx) ?: continue
@@ -466,6 +500,8 @@ class LogVideoRecorder {
             ErebusLogger.w(TAG, "LOG VIDEO audio feed exited: ${t.message}")
         }
     }
+
+    fun currentAudioLevel(): Float = if (running.get() && expectAudioTrack) peakAudioLevelNorm else 0f
 
     private fun drainVideoLoop() {
         val codec = videoCodec ?: return
@@ -637,11 +673,5 @@ class LogVideoRecorder {
             }
             writeSampleDirectLocked(trackIndex, buffer, info)
         }
-    }
-
-    private fun computeTargetBitrate(w: Int, h: Int, fps: Double): Int {
-        val pixelsPerSec = w.toDouble() * h.toDouble() * fps.coerceIn(24.0, 120.0)
-        // High-grade ~0.35 bits per pixel compressed log target, clamped cleanly between 15 and 100 Mbps
-        return (pixelsPerSec * 0.35).toInt().coerceIn(15_000_000, 100_000_000)
     }
 }

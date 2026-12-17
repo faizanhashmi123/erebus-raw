@@ -85,7 +85,12 @@ object CameraCapabilityProbe {
         val physicalHeightMm: Float = 0f,
         val highSpeedVideoConfigs: List<HighSpeedVideoConfig> = emptyList(),
         val surface1080MaxFps: Double = 0.0,
-        val surface4kMaxFps: Double = 0.0
+        val surface4kMaxFps: Double = 0.0,
+        val aeCompMin: Int = 0,
+        val aeCompMax: Int = 0,
+        val aeCompStep: Float = 0f,
+        val maxAeRegions: Int = 0,
+        val maxAfRegions: Int = 0
     )
 
     fun evaluateCameraSnapshot(snapshot: RawCameraSnapshot): CameraDeviceCapability {
@@ -204,7 +209,12 @@ object CameraCapabilityProbe {
             surface4kMaxFps = snapshot.surface4kMaxFps,
             isMonochrome = isMonochrome,
             isDepthOnly = isDepthOnly,
-            hiddenFromLensRow = hiddenFromLensRow
+            hiddenFromLensRow = hiddenFromLensRow,
+            aeCompMin = snapshot.aeCompMin,
+            aeCompMax = snapshot.aeCompMax,
+            aeCompStep = snapshot.aeCompStep,
+            maxAeRegions = snapshot.maxAeRegions,
+            maxAfRegions = snapshot.maxAfRegions
         )
     }
 
@@ -649,6 +659,12 @@ object CameraCapabilityProbe {
             else -> "UNKNOWN"
         }
 
+        val aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val aeCompStepRational = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+        val aeCompStepFloat = aeCompStepRational?.toFloat() ?: 0f
+        val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+
         return RawCameraSnapshot(
             cameraId = camId,
             isLogicalMultiCamera = isLogical,
@@ -689,7 +705,12 @@ object CameraCapabilityProbe {
             physicalHeightMm = physicalSize?.height ?: 0f,
             highSpeedVideoConfigs = highSpeedConfigs,
             surface1080MaxFps = surface1080Max,
-            surface4kMaxFps = surface4kMax
+            surface4kMaxFps = surface4kMax,
+            aeCompMin = aeCompRange?.lower ?: 0,
+            aeCompMax = aeCompRange?.upper ?: 0,
+            aeCompStep = aeCompStepFloat,
+            maxAeRegions = maxAeRegions,
+            maxAfRegions = maxAfRegions
         )
     }
 

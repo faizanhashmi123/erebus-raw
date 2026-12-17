@@ -253,7 +253,14 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         deleted |= Util.DeleteUri(requireContext(), entry.getGcsvUri());
         deleted |= Util.DeleteUri(requireContext(), entry.getSidecarJsonUri());
         for (Uri uri : entry.getVideoUris()) {
-            deleted |= Util.DeleteUri(requireContext(), uri);
+            boolean mediaDeleted = false;
+            if ("content".equals(uri.getScheme()) && uri.toString().contains("/media/")) {
+                try {
+                    mediaDeleted = requireContext().getContentResolver().delete(uri, null, null) > 0;
+                } catch (Exception ignored) {
+                }
+            }
+            deleted |= mediaDeleted || Util.DeleteUri(requireContext(), uri);
         }
         return deleted;
     }
@@ -365,9 +372,11 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
 
             if (entry != null) {
                 if (isVideo) {
-                    entry.addVideoUri(uri);
-                    entry.setCreatedAt(documentFile.lastModified);
-                    entry.addSizeBytes(documentFile.sizeBytes);
+                    if (entry.getVideoUris().isEmpty()) {
+                        entry.addVideoUri(uri);
+                        entry.setCreatedAt(documentFile.lastModified);
+                        entry.addSizeBytes(documentFile.sizeBytes);
+                    }
                     if (documentFile.displayName != null
                             && documentFile.displayName.toLowerCase(Locale.ROOT).endsWith(".mp4")) {
                         entry.setIsLogVideo(true);
@@ -471,10 +480,63 @@ public class ConvertVideoFragment extends Fragment implements LifecycleObserver,
         }
     }
 
+    private void addMediaStoreVideoEntries(Map<String, VideoEntry> entries) {
+        if (getContext() == null) return;
+        String[] projection = new String[] {
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.SIZE,
+                MediaStore.Video.Media.DATE_MODIFIED
+        };
+        String selection = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? MediaStore.Video.Media.RELATIVE_PATH + " LIKE ? AND " + MediaStore.Video.Media.DISPLAY_NAME + " LIKE ?"
+                : MediaStore.Video.Media.DISPLAY_NAME + " LIKE ?";
+        String[] args = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? new String[] {"%Erebus%", "%.mp4"}
+                : new String[] {"%.mp4"};
+        try (Cursor c = requireContext().getContentResolver().query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                args,
+                MediaStore.Video.Media.DATE_MODIFIED + " DESC"
+        )) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                long id = c.getLong(0);
+                String disp = c.getString(1);
+                long size = c.getLong(2);
+                long dateModSec = c.getLong(3);
+                if (disp == null) continue;
+                String name = normalisedName(disp);
+                if (name == null) continue;
+                Uri uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id);
+                VideoEntry entry = entries.get(name);
+                if (entry == null) {
+                    entry = new VideoEntry(name);
+                    entries.put(name, entry);
+                    entry.setIsInternal(true);
+                }
+                if (entry.getVideoUris().isEmpty()) {
+                    entry.addVideoUri(uri);
+                    entry.setCreatedAt(dateModSec * 1000L);
+                    entry.addSizeBytes(size);
+                }
+                entry.setIsLogVideo(true);
+                if (disp.toUpperCase(Locale.ROOT).contains("_NORMAL")) {
+                    entry.setIsNormalVideo(true);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private Collection<VideoEntry> getVideos() {
         SharedPreferences sharedPrefs =
                 requireActivity().getSharedPreferences(SettingsViewModel.CAMERA_SHARED_PREFS, Context.MODE_PRIVATE);
         Map<String, VideoEntry> entries = new HashMap<>();
+
+        addMediaStoreVideoEntries(entries);
 
         String tempUri1 = sharedPrefs.getString(SettingsViewModel.PREFS_KEY_RAW_VIDEO_TEMP_OUTPUT_URI, null);
         if (tempUri1 != null && !tempUri1.isEmpty()) {

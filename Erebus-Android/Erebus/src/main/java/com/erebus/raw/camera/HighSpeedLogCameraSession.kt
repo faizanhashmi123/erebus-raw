@@ -76,6 +76,8 @@ class HighSpeedLogCameraSession(
     private var aeLocked = false
     @Volatile
     private var awbLocked = false
+    @Volatile
+    private var exposureCompSteps = 0
 
     @SuppressLint("MissingPermission")
     fun start(surfaceTexture: SurfaceTexture) {
@@ -155,7 +157,8 @@ class HighSpeedLogCameraSession(
         focusDiopters: Float,
         oisEnabled: Boolean,
         aeLocked: Boolean,
-        awbLocked: Boolean
+        awbLocked: Boolean,
+        exposureCompSteps: Int = 0
     ) {
         this.autoExposure = autoExposure
         this.iso = iso
@@ -165,6 +168,7 @@ class HighSpeedLogCameraSession(
         this.oisEnabled = oisEnabled
         this.aeLocked = aeLocked
         this.awbLocked = awbLocked
+        this.exposureCompSteps = exposureCompSteps
         val dev = cameraDevice ?: return
         val hs = highSpeedSession
         val reg = regularSession
@@ -296,6 +300,9 @@ class HighSpeedLogCameraSession(
                 if (autoExposure) {
                     builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     builder.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+                    runCatching {
+                        builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposureCompSteps)
+                    }
                 } else {
                     val maxPeriodNs = (1_000_000_000.0 / config.fpsMax.coerceAtLeast(30)).roundToLong()
                     val clampedExp = exposureNs.coerceIn(100_000L, maxPeriodNs)
@@ -348,6 +355,9 @@ class HighSpeedLogCameraSession(
                 if (autoExposure) {
                     builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                     builder.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+                    runCatching {
+                        builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposureCompSteps)
+                    }
                 } else {
                     val maxPeriodNs = (1_000_000_000.0 / config.fpsMax.coerceAtLeast(30)).roundToLong()
                     val clampedExp = exposureNs.coerceIn(100_000L, maxPeriodNs)

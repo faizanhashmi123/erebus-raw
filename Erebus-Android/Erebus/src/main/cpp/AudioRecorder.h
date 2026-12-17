@@ -33,6 +33,7 @@ public:
     int getChannels() const override;
     int64_t getFirstFrameTimestampNs() const override;
     uint32_t getXRunCount() const override;
+    float getPeakLevelNorm() const { return mPeakLevelNorm.load(std::memory_order_relaxed); }
     const std::vector<int16_t>& getAudioData(uint32_t& outNumFrames) const override;
 
 private:
@@ -55,6 +56,7 @@ private:
     std::atomic<uint32_t> mRingOverflowSamples;
     std::atomic<int64_t> mFirstSampleTimestampNs;
     std::atomic<uint32_t> mXRunCount;
+    std::atomic<float> mPeakLevelNorm;
 
     std::vector<int16_t> mAudioData;
     std::thread mCollectorThread;

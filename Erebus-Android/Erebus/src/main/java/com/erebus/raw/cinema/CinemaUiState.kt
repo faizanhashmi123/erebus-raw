@@ -285,6 +285,23 @@ object CameraOrientationMath {
             270 -> com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.REVERSE_PORTRAIT
             else -> com.erebus.raw.camera.NativeCameraBuffer.ScreenOrientation.PORTRAIT
         }
+
+    /**
+     * Inverse of GL shader rotateScreenUv: converts normalized viewfinder tap coordinates
+     * ([nx], [ny] in [0..1] top-left screen space) into normalized Camera2 sensor active-array
+     * coordinates for [cwOutputDegrees].
+     */
+    fun viewfinderTapToSensorUv(nx: Float, ny: Float, cwOutputDegrees: Int): Pair<Float, Float> {
+        val deg = ((cwOutputDegrees % 360) + 360) % 360
+        val x = nx.coerceIn(0f, 1f)
+        val y = ny.coerceIn(0f, 1f)
+        return when (deg) {
+            90 -> y to (1f - x)
+            180 -> (1f - x) to (1f - y)
+            270 -> (1f - y) to x
+            else -> x to y
+        }
+    }
 }
 
 /**
@@ -493,8 +510,17 @@ data class CinemaUiState(
     val normalVideoResolution: NormalVideoResolution = NormalVideoResolution.UHD_4K,
     val normalFilterEnabled: Boolean = false,
     val selectedNormalFilterId: String = "standard",
-    val zoomRatio: Float = 1.0f
+    val zoomRatio: Float = 1.0f,
+    val exposureCompSteps: Int = 0,
+    val audioLevelNorm: Float = 0f
 ) {
+    fun effectiveBurstOutputFormat(hdrBracket: Boolean): PhotoOutputFormat =
+        if (hdrBracket && photoOutputFormat == PhotoOutputFormat.RAW) {
+            PhotoOutputFormat.RAW_AND_JPEG
+        } else {
+            photoOutputFormat
+        }
+
     fun formatBadgeText(): String {
         val fpsLabel = if (abs(fps - 23.976) < 0.01) {
             "23.98p"
@@ -771,7 +797,8 @@ data class CinemaUiState(
                 copy(
                     manualEiActive = false,
                     autoExposure = !shutterIsManual,
-                    aeLocked = false
+                    aeLocked = false,
+                    exposureCompSteps = 0
                 )
             }
             ParameterTile.SHUTTER -> if (captureMode == CaptureMode.RAW_PHOTO) {

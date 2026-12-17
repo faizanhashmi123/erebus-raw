@@ -1057,6 +1057,13 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_EndStream(JNIEnv 
 }
 
 extern "C"
+JNIEXPORT jfloat JNICALL Java_com_erebus_raw_camera_NativeCamera_GetAudioLevel(JNIEnv *env, jobject thiz) {
+    auto rec = std::dynamic_pointer_cast<AudioRecorder>(gAudioRecorder);
+    if (!rec) return 0.0f;
+    return rec->getPeakLevelNorm();
+}
+
+extern "C"
 JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_SetFrameRate(
         JNIEnv *env, jobject thiz, jint frameRate)
 {

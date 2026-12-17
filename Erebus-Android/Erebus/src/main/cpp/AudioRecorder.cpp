@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -34,6 +35,7 @@ AudioRecorder::AudioRecorder(int audioDeviceId) :
     mRingOverflowSamples(0),
     mFirstSampleTimestampNs(0),
     mXRunCount(0),
+    mPeakLevelNorm(0.0f),
     mSampleRate(0),
     mChannelCount(0),
     mAudioDeviceId(audioDeviceId)
@@ -54,6 +56,7 @@ bool AudioRecorder::start(const int sampleRateHz, const int channels) {
     mRingOverflowSamples.store(0, std::memory_order_relaxed);
     mFirstSampleTimestampNs.store(0, std::memory_order_relaxed);
     mXRunCount.store(0, std::memory_order_relaxed);
+    mPeakLevelNorm.store(0.0f, std::memory_order_relaxed);
 
     mAudioData.clear();
     // Pre-reserve 5 minutes of PCM outside the audio callback
@@ -138,9 +141,16 @@ void AudioRecorder::drainLoop() {
 
         while(avail > 0) {
             size_t chunk = std::min(avail, scratch.size());
+            int maxAbs = 0;
             for(size_t i = 0; i < chunk; ++i) {
-                scratch[i] = mRingBuffer[(r + i) & kRingMask];
+                const int16_t s = mRingBuffer[(r + i) & kRingMask];
+                scratch[i] = s;
+                const int a = s < 0 ? -static_cast<int>(s) : static_cast<int>(s);
+                if (a > maxAbs) maxAbs = a;
             }
+            const float inst = std::sqrt(std::min(1.0f, static_cast<float>(maxAbs) / 32768.0f));
+            const float prev = mPeakLevelNorm.load(std::memory_order_relaxed);
+            mPeakLevelNorm.store(std::max(inst, prev * 0.72f), std::memory_order_relaxed);
             mRingReadIdx.store(r + chunk, std::memory_order_release);
             mAudioData.insert(mAudioData.end(), scratch.begin(), scratch.begin() + static_cast<ptrdiff_t>(chunk));
             avail -= chunk;

@@ -190,7 +190,8 @@ object PreRecordChecker {
         compressionFactor: Double = 0.65,
         measuredWriteOverrideMbPerSec: Double? = null,
         runWriteBenchmark: Boolean = false,
-        safTreeUri: Uri? = null
+        safTreeUri: Uri? = null,
+        bytesPerSecondOverride: Double? = null
     ): PreRecordReport {
         val targetDir = storageDir ?: context.getExternalFilesDir(null) ?: context.filesDir
         var freeBytes = 0L
@@ -236,7 +237,8 @@ object PreRecordChecker {
             benchmarkWriteSpeedMbPerSec(targetDir)
         } else 0.0
 
-        val bps = ExposureMath.estimateBytesPerSecond(width, height, bitsPerPixel, fps, compressionFactor)
+        val bps = bytesPerSecondOverride
+            ?: ExposureMath.estimateBytesPerSecond(width, height, bitsPerPixel, fps, compressionFactor)
         val estMbPerSec = bps / (1024.0 * 1024.0)
 
         return evaluate(

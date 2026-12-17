@@ -65,4 +65,41 @@ class PreRecordCheckerTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun estimatesCompressedLogAndNormalBytesPerSecondAccurately() {
+        val autoBitrateBps = LogVideoRecorder.computeTargetBitrate(3840, 2160, 24.0)
+        assertTrue(autoBitrateBps in 15_000_000..100_000_000)
+
+        val autoBytesPerSec = LogVideoRecorder.estimateEncodedBytesPerSecond(
+            w = 3840,
+            h = 2160,
+            fps = 24.0,
+            requestedBitrateMbps = 0,
+            includeAudio = true
+        )
+        assertEquals((autoBitrateBps + 192_000.0) / 8.0, autoBytesPerSec, 0.5)
+
+        val fixedBytesPerSec = LogVideoRecorder.estimateEncodedBytesPerSecond(
+            w = 1920,
+            h = 1080,
+            fps = 60.0,
+            requestedBitrateMbps = 80,
+            includeAudio = false
+        )
+        assertEquals(10_000_000.0, fixedBytesPerSec, 0.1)
+
+        // Verify evaluate() produces realistic multi-minute remaining time for compressed stream
+        val rep = PreRecordChecker.evaluate(
+            freeBytes = 30L * 1024L * 1024L * 1024L,
+            totalBytes = 64L * 1024L * 1024L * 1024L,
+            measuredWriteMbPerSec = 400.0,
+            estimatedMbPerSec = fixedBytesPerSec / (1024.0 * 1024.0),
+            batteryPercent = 80,
+            batteryTempC = 32.0f,
+            isCharging = false,
+            thermalStatusCode = PowerManager.THERMAL_STATUS_NONE
+        )
+        assertTrue("Expected >3000s remaining at 80 Mbps on 30GB free, got ${rep.remainingSeconds}", rep.remainingSeconds > 3000L)
+    }
 }

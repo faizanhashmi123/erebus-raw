@@ -134,4 +134,71 @@ object PhotoMediaStoreHelper {
             target.legacyFile?.delete()
         }
     }
+
+    /**
+     * Copies a finished MP4 clip into MediaStore.Video under Movies/Erebus so it appears
+     * immediately in Android Gallery / Google Photos and survives app uninstalls.
+     * Returns the published Uri on success, or null if copy failed (caller must keep source).
+     */
+    @Suppress("DEPRECATION")
+    fun publishVideoFileToMoviesErebus(
+        context: Context,
+        sourceFile: File,
+        displayName: String
+    ): Uri? {
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Erebus")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            val copied = runCatching {
+                resolver.openOutputStream(uri, "w")?.use { out ->
+                    sourceFile.inputStream().use { input ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                    out.flush()
+                } ?: throw IllegalStateException("openOutputStream returned null")
+            }.isSuccess
+            if (!copied) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
+            val done = ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
+            }
+            runCatching { resolver.update(uri, done, null, null) }
+            uri
+        } else {
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                "Erebus"
+            )
+            if (!dir.exists() && !dir.mkdirs()) return null
+            val dst = File(dir, displayName)
+            val copied = runCatching {
+                dst.outputStream().use { out ->
+                    sourceFile.inputStream().use { input ->
+                        input.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                    out.flush()
+                }
+            }.isSuccess
+            if (!copied) {
+                dst.delete()
+                return null
+            }
+            android.media.MediaScannerConnection.scanFile(
+                context,
+                arrayOf(dst.absolutePath),
+                arrayOf("video/mp4"),
+                null
+            )
+            Uri.fromFile(dst)
+        }
+    }
 }

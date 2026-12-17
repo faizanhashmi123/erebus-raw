@@ -58,7 +58,8 @@ data class CameraControlParams(
     val exposureCompSteps: Int = 0,
     val screenOrientationCode: Int = 0,
     val focusRegionNormX: Float = -1f,
-    val focusRegionNormY: Float = -1f
+    val focusRegionNormY: Float = -1f,
+    val tapRegionCwRotationDeg: Int = 0
 )
 
 /**
@@ -641,7 +642,12 @@ class HardwareRawCameraController(
             if (p.autoExposure) {
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
                 builder.set(CaptureRequest.CONTROL_AE_LOCK, p.aeLocked)
-                if (p.exposureCompSteps != 0) {
+                if (camCap.aeCompMax > camCap.aeCompMin) {
+                    builder.set(
+                        CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        p.exposureCompSteps.coerceIn(camCap.aeCompMin, camCap.aeCompMax)
+                    )
+                } else if (p.exposureCompSteps != 0) {
                     builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, p.exposureCompSteps)
                 }
             } else {
@@ -659,26 +665,48 @@ class HardwareRawCameraController(
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, !p.autoWb || p.recordingAwbLocked)
 
+            val tapMeteringRect: MeteringRectangle? = if (
+                p.focusRegionNormX in 0f..1f &&
+                p.focusRegionNormY in 0f..1f &&
+                camCap.activeArrayWidth > 0
+            ) {
+                val (sx, sy) = com.erebus.raw.cinema.CameraOrientationMath.viewfinderTapToSensorUv(
+                    p.focusRegionNormX,
+                    p.focusRegionNormY,
+                    p.tapRegionCwRotationDeg
+                )
+                val aaRect = activeArrayRectCache[statsCamId]
+                val aaL = aaRect?.left ?: 0
+                val aaT = aaRect?.top ?: 0
+                val aw = (aaRect?.width() ?: camCap.activeArrayWidth).coerceAtLeast(1)
+                val ah = (aaRect?.height() ?: camCap.activeArrayHeight).coerceAtLeast(1)
+                val rw = (aw * 0.25f).roundToInt().coerceAtLeast(8)
+                val rh = (ah * 0.25f).roundToInt().coerceAtLeast(8)
+                val cx = aaL + (aw * sx).roundToInt()
+                val cy = aaT + (ah * sy).roundToInt()
+                val rect = Rect(
+                    (cx - rw / 2).coerceIn(aaL, aaL + aw - 1),
+                    (cy - rh / 2).coerceIn(aaT, aaT + ah - 1),
+                    (cx + rw / 2).coerceIn(aaL + 1, aaL + aw),
+                    (cy + rh / 2).coerceIn(aaT + 1, aaT + ah)
+                )
+                MeteringRectangle(rect, 1000)
+            } else {
+                null
+            }
+
+            if (tapMeteringRect != null && p.autoExposure && !p.aeLocked && camCap.maxAeRegions > 0) {
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapMeteringRect))
+            }
+
             if (p.autoFocus && !p.afLocked && camCap.minimumFocusDistanceDiopters > 0f) {
                 builder.set(
                     CaptureRequest.CONTROL_AF_MODE,
                     if (p.focusForVideo) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                     else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
-                if (p.focusRegionNormX in 0f..1f && p.focusRegionNormY in 0f..1f && camCap.activeArrayWidth > 0) {
-                    val aw = camCap.activeArrayWidth
-                    val ah = camCap.activeArrayHeight
-                    val rw = (aw * 0.25f).roundToInt()
-                    val rh = (ah * 0.25f).roundToInt()
-                    val cx = (aw * p.focusRegionNormX).roundToInt()
-                    val cy = (ah * p.focusRegionNormY).roundToInt()
-                    val rect = Rect(
-                        (cx - rw / 2).coerceIn(0, aw - 1),
-                        (cy - rh / 2).coerceIn(0, ah - 1),
-                        (cx + rw / 2).coerceIn(1, aw),
-                        (cy + rh / 2).coerceIn(1, ah)
-                    )
-                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(MeteringRectangle(rect, 1000)))
+                if (tapMeteringRect != null && camCap.maxAfRegions > 0) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tapMeteringRect))
                 }
             } else if (camCap.minimumFocusDistanceDiopters > 0f) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
