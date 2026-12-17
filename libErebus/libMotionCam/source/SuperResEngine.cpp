@@ -1733,7 +1733,7 @@ namespace motioncam {
                             if (refV < 0.85f && valRaw < 0.90f) {
                                 const float diff = std::abs(val - refV);
                                 const float tol = cfg.hdrBracket
-                                        ? (0.08f + 0.35f * std::min(refV, val))
+                                        ? (0.02f + 0.25f * std::min(refV, val))
                                         : (0.05f + 0.25f * std::min(refV, val));
                                 if (diff > tol) {
                                     const float over = (diff - tol) / tol;
