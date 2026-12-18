@@ -305,6 +305,19 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var edgeStartSteps: Int = 0
     private var edgeStartZoom: Float = 1.0f
     private var edgeHintShown: Boolean = false
+    private var lastZoomHapticStep: Int = 10
+    private var lastZoomHapticMs: Long = 0L
+    private val hideZoomBarRunnable = Runnable {
+        zoomSliderOpen = false
+        renderState()
+    }
+    private fun scheduleHideZoomBar() {
+        mainHandler.removeCallbacks(hideZoomBarRunnable)
+        mainHandler.postDelayed(hideZoomBarRunnable, 3500L)
+    }
+    private fun maybePlayZoomTick(@Suppress("UNUSED_PARAMETER") nextZoom: Float) {
+        // Dragging zoom/EV stays silent; only shutter/button clicks play sound.
+    }
     private var hdrSavedJpegHintShown: Boolean = false
     private var photoTimerRunnable: Runnable? = null
     private lateinit var presetManager: CameraPresetManager
@@ -1334,10 +1347,15 @@ class CinemaCameraActivity : AppCompatActivity(),
                 uiState = uiState.copy(zoomRatio = nextZoom)
                 recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
                 recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
+                maybePlayZoomTick(nextZoom)
                 pushGlMonitoringState()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                mainHandler.removeCallbacks(hideZoomBarRunnable)
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                scheduleHideZoomBar()
+            }
         })
         recordingZoomResetBtn.setOnClickListener {
             uiState = uiState.copy(zoomRatio = 1.0f)
@@ -1400,19 +1418,16 @@ class CinemaCameraActivity : AppCompatActivity(),
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 pinchActive = true
-                zoomSliderOpen = true
                 return true
             }
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val nextZoom = (uiState.zoomRatio * detector.scaleFactor).coerceIn(1.0f, 5.0f)
                 uiState = uiState.copy(zoomRatio = nextZoom)
-                recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
-                recordingZoomSeekBar.progress = ((nextZoom - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
-                recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
-                zoomPillBtn.text = String.format(Locale.US, "%.1fx", nextZoom)
                 pushGlMonitoringState()
                 renderState()
                 return true
+            }
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
             }
         })
 
@@ -1426,21 +1441,9 @@ class CinemaCameraActivity : AppCompatActivity(),
                 val (minS, maxS, stepEv) = currentAeCompBounds()
                 val deltaEv = (dy / (h * 0.5f)) * 3f
                 val steps = (edgeStartSteps + (deltaEv / stepEv).roundToInt()).coerceIn(minS, maxS)
-                val changed = steps != uiState.exposureCompSteps
-                if (changed || !evCompBarVisible) {
+                if (steps != uiState.exposureCompSteps) {
                     uiState = uiState.copy(autoExposure = true, exposureCompSteps = steps)
-                    evCompBarVisible = true
-                    evCompContainer.visibility = View.VISIBLE
-                    mainHandler.removeCallbacks(hideEvCompRunnable)
-                    val span = (maxS - minS).coerceAtLeast(1)
-                    if (evCompSeekBar.max != span) evCompSeekBar.max = span
-                    evCompSeekBar.progress = steps - minS
-                    evCompValueText.text = formatEvLabel(steps, stepEv)
-                    evCompResetBtn.visibility = if (steps != 0) View.VISIBLE else View.GONE
-                    if (changed) {
-                        soundFx.playTick(evCompSeekBar)
-                        syncCinemaSnapshotToNative(uiState)
-                    }
+                    syncCinemaSnapshotToNative(uiState)
                     renderState()
                 }
             }
@@ -1449,12 +1452,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         val applyEdgeZoom = { dy: Float, h: Int ->
             if (h > 0) {
                 val nextZoom = (edgeStartZoom + (dy / (h * 0.45f)) * 4.0f).coerceIn(1.0f, 5.0f)
-                zoomSliderOpen = true
                 uiState = uiState.copy(zoomRatio = nextZoom)
-                recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
-                recordingZoomSeekBar.progress = ((nextZoom - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
-                recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
-                zoomPillBtn.text = String.format(Locale.US, "%.1fx", nextZoom)
                 pushGlMonitoringState()
                 renderState()
             }
@@ -1513,6 +1511,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     edgeLocked = false
                     if (wasEdgeLocked) {
                         if (activeEdge == 1) scheduleHideEvComp()
+                        else if (activeEdge == 2) scheduleHideZoomBar()
                         return@setOnTouchListener true
                     }
                     if (event.actionMasked == MotionEvent.ACTION_CANCEL) return@setOnTouchListener true
@@ -4062,12 +4061,6 @@ class CinemaCameraActivity : AppCompatActivity(),
             }
             hardwareCameraController?.updateControls(buildCameraControlParams(uiState))
         }
-        if (uiState.autoExposure && !uiState.isRecording) {
-            evCompBarVisible = true
-            scheduleHideEvComp()
-            renderState()
-        }
-
         focusReticleView.visibility = View.VISIBLE
         val size = focusReticleView.width.takeIf { it > 0 } ?: 112
         focusReticleView.translationX = (xPx - size / 2f).coerceIn(0f, (width - size).toFloat().coerceAtLeast(0f))
@@ -7629,43 +7622,11 @@ class CinemaCameraActivity : AppCompatActivity(),
             )
         }
 
-        val showZoomPill = !clean && uiState.homeSheetKind == HomeSheetKind.NONE
-        zoomPillBtn.visibility = if (showZoomPill) View.VISIBLE else View.GONE
-        if (showZoomPill) {
-            val zoomed = uiState.zoomRatio > 1.02f
-            zoomPillBtn.text = String.format(Locale.US, "%.1fx", uiState.zoomRatio)
-            zoomPillBtn.setTextColor(
-                ContextCompat.getColor(
-                    this,
-                    if (zoomed || zoomSliderOpen) R.color.erebus_amber else R.color.erebus_text_primary
-                )
-            )
-            zoomPillBtn.setBackgroundResource(
-                if (zoomed || zoomSliderOpen) R.drawable.bg_erebus_pill_amber else R.drawable.bg_erebus_pill
-            )
-        }
+        zoomPillBtn.visibility = View.GONE
+        zoomPillBtn.text = String.format(Locale.US, "%.1fx", uiState.zoomRatio)
 
-        recordingZoomContainer.visibility = if (!clean && (uiState.isRecording || zoomSliderOpen || uiState.zoomRatio > 1.01f)) View.VISIBLE else View.GONE
-        recordingZoomValueText.text = String.format(Locale.US, "%.1fx", uiState.zoomRatio)
-        val wantProgress = ((uiState.zoomRatio - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
-        if (recordingZoomSeekBar.progress != wantProgress) {
-            recordingZoomSeekBar.progress = wantProgress
-        }
-        recordingZoomResetBtn.visibility = if (uiState.zoomRatio > 1.02f) View.VISIBLE else View.GONE
-
-        val showEvComp = !clean && evCompBarVisible && uiState.autoExposure &&
-            uiState.homeSheetKind == HomeSheetKind.NONE
-        evCompContainer.visibility = if (showEvComp) View.VISIBLE else View.GONE
-        if (showEvComp) {
-            val (minStep, maxStep, stepEv) = currentAeCompBounds()
-            val span = (maxStep - minStep).coerceAtLeast(1)
-            val clamped = uiState.exposureCompSteps.coerceIn(minStep, maxStep)
-            if (evCompSeekBar.max != span) evCompSeekBar.max = span
-            val wantEvProg = clamped - minStep
-            if (evCompSeekBar.progress != wantEvProg) evCompSeekBar.progress = wantEvProg
-            evCompValueText.text = formatEvLabel(clamped, stepEv)
-            evCompResetBtn.visibility = if (clamped != 0) View.VISIBLE else View.GONE
-        }
+        recordingZoomContainer.visibility = View.GONE
+        evCompContainer.visibility = View.GONE
 
         firstStartLoadingGroup.visibility = if (uiState.cameraStarting && uiState.cameraFailedMessage == null && blurredHoldImageView.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         cameraFailedOverlay.visibility = if (!uiState.cameraFailedMessage.isNullOrBlank()) {

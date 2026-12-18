@@ -194,11 +194,27 @@ class AboutErebusActivity : AppCompatActivity() {
                 animStyle = 2
             ),
             FeatureGuideItem(
+                iconRes = R.drawable.ic_erebus_look,
+                title = "QUICK SHARE (4K HDR HLG & SDR)",
+                badge = "QUICK SHARE",
+                whatItDoes = "Processes RAW sensor frames through GPU local tone mapping, AgX SDR or 10-bit BT.2020 HLG HDR, memory-color sculpting, and -0.5 EV highlight protection.",
+                bestWayToUse = "Use HDR (10-bit HLG) with Natural, Rich, or Warm presets for punchy, ready-to-share clips straight to Google Photos or social apps.",
+                animStyle = 4
+            ),
+            FeatureGuideItem(
+                iconRes = R.drawable.ic_erebus_fps,
+                title = "STANDARD Video (Up to 60 fps)",
+                badge = "STANDARD",
+                whatItDoes = "Records universally compatible 8-bit H.264 MP4 up to 4K 60 fps with live 35mm film filters or custom .cube LUTs baked directly into the file.",
+                bestWayToUse = "Pick 1080p 50/60p for smooth action or 4K 30p with a 35mm film look when you want instant playback anywhere.",
+                animStyle = 1
+            ),
+            FeatureGuideItem(
                 iconRes = R.drawable.ic_erebus_exposure,
-                title = "Manual Controls & DNG White Balance",
+                title = "Edge Swipes & Manual Controls",
                 badge = "CONTROL",
-                whatItDoes = "Provides EI/ISO steps, FPS-locked shutter angle (180°), DNG-matrix Kelvin WB + Tint/Magenta, and manual focus with 4x magnify.",
-                bestWayToUse = "Keep shutter at 180° for natural cinema cadence; long-press any bottom tile to reset back to Auto or Default.",
+                whatItDoes = "Drag the left viewfinder edge up/down for Auto Brightness (EV), drag the right edge or pinch for smooth 1.0x–5.0x Zoom with tactile ticks, or use EI/Shutter/WB/Focus tiles.",
+                bestWayToUse = "Swipe the left/right edges one-handed while idle or recording; swipe horizontally in the center to switch modes or long-press any tile to reset.",
                 animStyle = 3
             ),
             FeatureGuideItem(

@@ -838,7 +838,8 @@
             android:paddingEnd="10dp"
             android:text="1.0x"
             android:textColor="@color/erebus_text_primary"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            android:visibility="gone" />
 
         <!-- HUD Restore Hint when overlays hidden by swipe up/down -->
         <TextView

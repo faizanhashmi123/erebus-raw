@@ -152,7 +152,8 @@ class LogVideoRecorder {
             codec.configure(withHints, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (err: Throwable) {
             if (withHints !== baseFmt) {
-                ErebusLogger.w(TAG, "Encoder rejected realtime hints (${err.message}); retrying base format")
+                ErebusLogger.w(TAG, "Encoder rejected realtime hints (${err.message}); resetting and retrying base format")
+                runCatching { codec.reset() }
                 codec.configure(baseFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } else {
                 throw err
