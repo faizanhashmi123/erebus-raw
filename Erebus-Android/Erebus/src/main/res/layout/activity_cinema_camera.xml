@@ -1389,7 +1389,7 @@
                 style="@style/Erebus.Text.ModeLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="NORMAL" />
+                android:text="STANDARD" />
 
             <View
                 android:id="@+id/modeNormalDot"
@@ -1417,7 +1417,7 @@
                 style="@style/Erebus.Text.ModeLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="APPLE" />
+                android:text="QUICK SHARE" />
 
             <View
                 android:id="@+id/modeAppleDot"

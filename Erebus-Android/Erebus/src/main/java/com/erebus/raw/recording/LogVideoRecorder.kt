@@ -120,6 +120,46 @@ class LogVideoRecorder {
     private data class QueuedSample(val isVideo: Boolean, val data: ByteArray, val info: MediaCodec.BufferInfo)
     private val preMuxQueue = ArrayList<QueuedSample>(64)
 
+    private fun applyRealtimeEncoderHints(fmt: MediaFormat, fpsInt: Int) {
+        runCatching { fmt.setInteger(MediaFormat.KEY_PRIORITY, 0) }
+            .onFailure { ErebusLogger.w(TAG, "KEY_PRIORITY unsupported: ${it.message}") }
+        runCatching { fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, fpsInt) }
+            .onFailure { ErebusLogger.w(TAG, "KEY_OPERATING_RATE unsupported: ${it.message}") }
+        runCatching {
+            fmt.setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            )
+        }.onFailure { ErebusLogger.w(TAG, "KEY_BITRATE_MODE unsupported: ${it.message}") }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { fmt.setInteger(MediaFormat.KEY_LATENCY, 1) }
+                .onFailure { ErebusLogger.w(TAG, "KEY_LATENCY unsupported: ${it.message}") }
+        }
+    }
+
+    private fun configureEncoderWithOptionalHints(
+        codec: MediaCodec,
+        baseFmt: MediaFormat,
+        fpsInt: Int
+    ) {
+        val withHints = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaFormat(baseFmt)
+        } else {
+            baseFmt
+        }
+        applyRealtimeEncoderHints(withHints, fpsInt)
+        try {
+            codec.configure(withHints, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (err: Throwable) {
+            if (withHints !== baseFmt) {
+                ErebusLogger.w(TAG, "Encoder rejected realtime hints (${err.message}); retrying base format")
+                codec.configure(baseFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } else {
+                throw err
+            }
+        }
+    }
+
     fun start(
         context: Context,
         pfd: ParcelFileDescriptor,
@@ -211,7 +251,7 @@ class LogVideoRecorder {
                     } else {
                         MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
                     }
-                    c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    configureEncoderWithOptionalHints(c, fmt, fpsInt)
                     val s = c.createInputSurface()
                     c.start()
                     codec = c
@@ -247,7 +287,7 @@ class LogVideoRecorder {
                 } else {
                     MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
                 }
-                c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                configureEncoderWithOptionalHints(c, fmt, fpsInt)
                 val s = c.createInputSurface()
                 c.start()
                 codec = c
@@ -299,7 +339,7 @@ class LogVideoRecorder {
             } else {
                 MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             }
-            c.configure(avcFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            configureEncoderWithOptionalHints(c, avcFormat, fpsInt)
             val s = c.createInputSurface()
             c.start()
             codec = c

@@ -95,8 +95,8 @@ enum class CaptureMode(val label: String) {
     RAW_PHOTO("RAW PHOTO"),
     RAW_VIDEO("RAW VIDEO"),
     LOG_VIDEO("LOG VIDEO"),
-    NORMAL("NORMAL"),
-    APPLE("APPLE")
+    NORMAL("STANDARD"),
+    APPLE("QUICK SHARE")
 }
 
 enum class PhotoResolutionMode(val label: String, val badgeSuffix: String) {

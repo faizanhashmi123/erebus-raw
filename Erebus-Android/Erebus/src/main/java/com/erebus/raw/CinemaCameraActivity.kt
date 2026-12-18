@@ -299,9 +299,12 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var logVideoSidecarJson: String? = null
     private var rawRecordingLocalFile: File? = null
     private var rawRecordingSafDoc: DocumentFile? = null
-    private var zoomScrubActive: Boolean = false
-    private var zoomScrubStartY: Float = 0f
-    private var zoomScrubStartRatio: Float = 1.0f
+    private var edgeMode: Int = 0 // 0=none, 1=brightness, 2=zoom
+    private var edgeLocked: Boolean = false
+    private var edgeStartY: Float = 0f
+    private var edgeStartSteps: Int = 0
+    private var edgeStartZoom: Float = 1.0f
+    private var edgeHintShown: Boolean = false
     private var hdrSavedJpegHintShown: Boolean = false
     private var photoTimerRunnable: Runnable? = null
     private lateinit var presetManager: CameraPresetManager
@@ -338,6 +341,16 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var activePhotoFilterLutId: String? = null
     private var uploadedRendererLutTag: String? = null
     private val cameraProbeGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private var lastShownEiText: String = ""
+    private var lastShownShutterText: String = ""
+    private var lastShownFocusText: String = ""
+    @Volatile
+    private var lastFacePushMs: Long = 0L
+    @Volatile
+    private var lastPushedFaceGain: Float = 1.0f
+    @Volatile
+    private var lastPushedFaceValid: Boolean = false
+    private val lastPushedFaceRect = floatArrayOf(0.5f, 0.5f, 0.1f, 0.1f)
 
     // Views
     private lateinit var cinemaRoot: ConstraintLayout
@@ -963,7 +976,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                 autoFocus = true,
                 focusDistanceDiopters = 0f,
                 aeLocked = false,
-                afLocked = false
+                afLocked = false,
+                cropPreset = if (mode == CaptureMode.APPLE) CropPreset.RATIO_16_9 else CropPreset.FULL
             )
             return
         }
@@ -1402,9 +1416,55 @@ class CinemaCameraActivity : AppCompatActivity(),
             }
         })
 
+        val applyEdgeBrightness = { dy: Float, h: Int ->
+            if (!uiState.autoExposure) {
+                if (!edgeHintShown) {
+                    edgeHintShown = true
+                    showBanner("Brightness swipe works in Auto exposure")
+                }
+            } else if (h > 0) {
+                val (minS, maxS, stepEv) = currentAeCompBounds()
+                val deltaEv = (dy / (h * 0.5f)) * 3f
+                val steps = (edgeStartSteps + (deltaEv / stepEv).roundToInt()).coerceIn(minS, maxS)
+                val changed = steps != uiState.exposureCompSteps
+                if (changed || !evCompBarVisible) {
+                    uiState = uiState.copy(autoExposure = true, exposureCompSteps = steps)
+                    evCompBarVisible = true
+                    evCompContainer.visibility = View.VISIBLE
+                    mainHandler.removeCallbacks(hideEvCompRunnable)
+                    val span = (maxS - minS).coerceAtLeast(1)
+                    if (evCompSeekBar.max != span) evCompSeekBar.max = span
+                    evCompSeekBar.progress = steps - minS
+                    evCompValueText.text = formatEvLabel(steps, stepEv)
+                    evCompResetBtn.visibility = if (steps != 0) View.VISIBLE else View.GONE
+                    if (changed) {
+                        soundFx.playTick(evCompSeekBar)
+                        syncCinemaSnapshotToNative(uiState)
+                    }
+                    renderState()
+                }
+            }
+        }
+
+        val applyEdgeZoom = { dy: Float, h: Int ->
+            if (h > 0) {
+                val nextZoom = (edgeStartZoom + (dy / (h * 0.45f)) * 4.0f).coerceIn(1.0f, 5.0f)
+                zoomSliderOpen = true
+                uiState = uiState.copy(zoomRatio = nextZoom)
+                recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
+                recordingZoomSeekBar.progress = ((nextZoom - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
+                recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
+                zoomPillBtn.text = String.format(Locale.US, "%.1fx", nextZoom)
+                pushGlMonitoringState()
+                renderState()
+            }
+        }
+
         viewfinderSurfaceHost.setOnTouchListener { v, event ->
             scaleDetector.onTouchEvent(event)
             if (scaleDetector.isInProgress) {
+                edgeMode = 0
+                edgeLocked = false
                 return@setOnTouchListener true
             }
             when (event.actionMasked) {
@@ -1412,43 +1472,57 @@ class CinemaCameraActivity : AppCompatActivity(),
                     pinchActive = false
                     downX = event.x
                     downY = event.y
-                    val onEdge = v.width > 0 && (event.x < v.width * 0.25f || event.x > v.width * 0.75f)
-                    zoomScrubActive = uiState.isRecording && onEdge
-                    zoomScrubStartY = event.y
-                    zoomScrubStartRatio = uiState.zoomRatio
+                    edgeMode = if (v.width > 0) {
+                        when {
+                            event.x < v.width * 0.22f -> 1
+                            event.x > v.width * 0.78f -> 2
+                            else -> 0
+                        }
+                    } else 0
+                    edgeStartY = event.y
+                    edgeStartSteps = uiState.exposureCompSteps
+                    edgeStartZoom = uiState.zoomRatio
+                    edgeLocked = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (pinchActive) return@setOnTouchListener true
-                    if (zoomScrubActive && uiState.isRecording && v.height > 0) {
-                        val deltaY = zoomScrubStartY - event.y
-                        val nextZoom = (zoomScrubStartRatio + (deltaY / (v.height * 0.45f)) * 4.0f).coerceIn(1.0f, 5.0f)
-                        uiState = uiState.copy(zoomRatio = nextZoom)
-                        recordingZoomValueText.text = String.format(Locale.US, "%.1fx", nextZoom)
-                        recordingZoomSeekBar.progress = ((nextZoom - 1.0f) * 100f).roundToInt().coerceIn(0, 400)
-                        recordingZoomResetBtn.visibility = if (nextZoom > 1.02f) View.VISIBLE else View.GONE
-                        zoomPillBtn.text = String.format(Locale.US, "%.1fx", nextZoom)
-                        pushGlMonitoringState()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (pinchActive) {
-                        pinchActive = false
+                    if (edgeMode != 0) {
+                        val dy = edgeStartY - event.y
+                        val lockPx = 14f * resources.displayMetrics.density
+                        if (!edgeLocked && abs(dy) > lockPx) {
+                            edgeLocked = true
+                        }
+                        if (edgeLocked) {
+                            if (edgeMode == 1) applyEdgeBrightness(dy, v.height) else applyEdgeZoom(dy, v.height)
+                        }
                         return@setOnTouchListener true
                     }
-                    val wasZoomScrub = zoomScrubActive && abs(event.y - zoomScrubStartY) > 18f
-                    zoomScrubActive = false
-                    if (wasZoomScrub) return@setOnTouchListener true
+                    false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (pinchActive) {
+                        pinchActive = false
+                        edgeMode = 0
+                        edgeLocked = false
+                        return@setOnTouchListener true
+                    }
+                    val activeEdge = edgeMode
+                    val wasEdgeLocked = edgeLocked
+                    edgeMode = 0
+                    edgeLocked = false
+                    if (wasEdgeLocked) {
+                        if (activeEdge == 1) scheduleHideEvComp()
+                        return@setOnTouchListener true
+                    }
+                    if (event.actionMasked == MotionEvent.ACTION_CANCEL) return@setOnTouchListener true
                     val dx = event.x - downX
                     val dy = event.y - downY
                     when {
-                        abs(dx) > 75f && abs(dx) > abs(dy) * 1.3f -> {
+                        activeEdge == 0 && abs(dx) > 75f && abs(dx) > abs(dy) * 1.3f -> {
                             stepCaptureMode(if (dx < 0f) +1 else -1)
                         }
-                        abs(dy) > 75f && abs(dy) > abs(dx) * 1.3f -> {
+                        activeEdge == 0 && abs(dy) > 75f && abs(dy) > abs(dx) * 1.3f -> {
                             uiState = uiState.copy(
                                 cleanFeedEnabled = !uiState.cleanFeedEnabled,
                                 homeSheetKind = HomeSheetKind.NONE,
@@ -1925,7 +1999,23 @@ class CinemaCameraActivity : AppCompatActivity(),
                                 exposureNs = if (uiState.autoExposure) exposureNs else uiState.exposureNs,
                                 focusDistanceDiopters = if (uiState.autoFocus && focusDiopters >= 0f) focusDiopters else uiState.focusDistanceDiopters
                             )
-                            renderState()
+                            val eiStr = uiState.homeTileDisplayValue(ParameterTile.EI)
+                            if (eiStr != lastShownEiText) {
+                                lastShownEiText = eiStr
+                                TextFitHelper.fitWhenLaidOut(tileEiValue, eiStr, 13f, 11f, maxLines = 2)
+                            }
+                            val shStr = uiState.homeTileDisplayValue(ParameterTile.SHUTTER)
+                            if (shStr != lastShownShutterText) {
+                                lastShownShutterText = shStr
+                                TextFitHelper.fitWhenLaidOut(tileShutterValue, shStr, 13f, 11f, maxLines = 2)
+                            }
+                            if (needFocus) {
+                                val focStr = uiState.homeTileDisplayValue(ParameterTile.FOCUS)
+                                if (focStr != lastShownFocusText) {
+                                    lastShownFocusText = focStr
+                                    TextFitHelper.fitWhenLaidOut(tileFocusValue, focStr, 13f, 11f, maxLines = 2)
+                                }
+                            }
                         }
                     }
                 }
@@ -1945,7 +2035,29 @@ class CinemaCameraActivity : AppCompatActivity(),
                     appleFaceRect[3] = ry
                 }
                 if (uiState.captureMode == CaptureMode.APPLE) {
-                    pushGlMonitoringState()
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val gainChanged = kotlin.math.abs(appleFaceGainEma - lastPushedFaceGain) > 0.01f
+                    val moved = valid && (
+                        kotlin.math.abs(cx - lastPushedFaceRect[0]) > 0.015f ||
+                        kotlin.math.abs(cy - lastPushedFaceRect[1]) > 0.015f ||
+                        kotlin.math.abs(rx - lastPushedFaceRect[2]) > 0.015f ||
+                        kotlin.math.abs(ry - lastPushedFaceRect[3]) > 0.015f
+                    )
+                    val validChanged = appleFaceValid != lastPushedFaceValid
+                    if ((now - lastFacePushMs >= 100L) && (gainChanged || moved || validChanged)) {
+                        lastFacePushMs = now
+                        lastPushedFaceGain = appleFaceGainEma
+                        lastPushedFaceValid = appleFaceValid
+                        lastPushedFaceRect[0] = appleFaceRect[0]
+                        lastPushedFaceRect[1] = appleFaceRect[1]
+                        lastPushedFaceRect[2] = appleFaceRect[2]
+                        lastPushedFaceRect[3] = appleFaceRect[3]
+                        postToMainIfAlive {
+                            if (uiState.captureMode == CaptureMode.APPLE) {
+                                pushGlMonitoringState()
+                            }
+                        }
+                    }
                 }
             }
         ).also {
@@ -4062,6 +4174,20 @@ class CinemaCameraActivity : AppCompatActivity(),
         syncCinemaSnapshotToNative(uiState)
         renderState()
 
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val hintKey = "mode_hint_seen_${mode.name}"
+        if (!prefs.getBoolean(hintKey, false)) {
+            prefs.edit().putBoolean(hintKey, true).apply()
+            val hint = when (mode) {
+                CaptureMode.RAW_PHOTO -> "16-bit DNG photos with multi-frame HDR"
+                CaptureMode.RAW_VIDEO -> "12-bit DNG, full control"
+                CaptureMode.LOG_VIDEO -> "10-bit Log & cinema gamuts for grading"
+                CaptureMode.NORMAL -> "Standard H.264 video with live film looks"
+                CaptureMode.APPLE -> "Ready-to-share 4K, HDR or SDR"
+            }
+            showBanner(hint)
+        }
+
         // Smoothly cross-fade off blurred hold in 220ms since GL stream re-renders next frame immediately
         glSurfaceView?.requestRender()
         mainHandler.postDelayed({ if (!isActivityStoppedOrDead()) dismissBlurredHoldOverlay() }, animDurationMs(180L))
@@ -4376,7 +4502,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         set.applyTo(cinemaRoot)
 
-        val hPad = ((if (isLandscape) 4f else if (widthDp < 370f || fontScale > 1.15f) 5f else 7f) * density).toInt()
+        val hPad = ((if (isLandscape) 4f else if (widthDp < 370f || fontScale > 1.15f) 3.5f else 5f) * density).toInt()
         for ((wrap, btn) in listOf(
             modeRawPhotoWrap to modeRawPhotoBtn,
             modeRawVideoWrap to modeRawVideoBtn,
@@ -4391,8 +4517,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             wrap.minimumHeight = (36f * density).toInt()
             wrap.setPadding(hPad, (4f * density).toInt(), hPad, (4f * density).toInt())
             TextFitHelper.enforceNoMidWordCut(btn)
-            btn.maxLines = 2
-            val targetSp = if (isLandscape) 11.5f else if (widthDp < 370f || fontScale > 1.15f) 11.5f else 13f
+            btn.maxLines = if (isLandscape) 2 else 1
+            val targetSp = if (isLandscape) 10.5f else if (widthDp < 370f || fontScale > 1.15f) 9.5f else 10.5f
             btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
         }
 
@@ -5523,7 +5649,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         renderState()
     }
 
-    private fun startAppleVideoSession() {
+    private fun startAppleVideoSession(forceSdrFallback: Boolean = false) {
         val cam = nativeCamera
         if (cam == null) {
             showBanner("Camera source not ready")
@@ -5537,11 +5663,12 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
 
         val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
-        var useHdr = uiState.appleHdrEnabled
+        var useHdr = uiState.appleHdrEnabled && !forceSdrFallback
         if (useHdr && !encCap.hevc10BitSupported) {
             useHdr = false
             uiState = uiState.copy(appleHdrEnabled = false)
-            showBanner("10-bit HEVC Main10 unsupported; using SDR")
+            persistMonitoringPrefs()
+            showBanner("HDR not supported, recording SDR")
         }
         if (!useHdr && !encCap.h264Supported) {
             showBanner("H.264 encoder unavailable on this device")
@@ -5635,6 +5762,11 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
 
+        if (uiState.autoWb) {
+            hardwareCameraController?.updateAutoWbRecordingLock(true, true)
+        }
+        pushGlMonitoringState()
+
         val recorder = LogVideoRecorder()
         val encodeCurve = if (useHdr) PreviewCurve.HLG else PreviewCurve.REC709
         val encodeCodecId = if (useHdr) "hevc10" else "h264"
@@ -5656,10 +5788,19 @@ class CinemaCameraActivity : AppCompatActivity(),
                 allowFallback = false
             )
         }.getOrElse { err ->
+            runCatching { recorder.stop() }
             runCatching { pendingPfd.close() }
             runCatching { safDoc?.delete() }
             runCatching { localPendingFile?.delete() }
-            showBanner("APPLE video error: ${err.message ?: "Encoder unavailable"}")
+            if (useHdr && !forceSdrFallback && encCap.h264Supported) {
+                ErebusLogger.e(TAG, "APPLE HDR encoder start failed (${err.message}); falling back to SDR", err)
+                uiState = uiState.copy(appleHdrEnabled = false)
+                persistMonitoringPrefs()
+                showBanner("HDR not supported, recording SDR")
+                startAppleVideoSession(forceSdrFallback = true)
+            } else {
+                showBanner("APPLE video error: ${err.message ?: "Encoder unavailable"}")
+            }
             return
         }
 
@@ -5719,6 +5860,38 @@ class CinemaCameraActivity : AppCompatActivity(),
                 startMonoNs = startResult.startMonoNs,
                 targetFps = ExposureMath.exactFpsValue(uiState.fps),
                 bitDepth = encodeBitDepth,
+                onSurfaceSetupFailed = { reason ->
+                    ErebusLogger.e(TAG, "APPLE encoder EGL setup failed (useHdr=$useHdr): $reason")
+                    postToMainIfAlive {
+                        if (uiState.isRecording && uiState.activeRecordingMode == CaptureMode.APPLE && logVideoRecorder === recorder) {
+                            glRenderer?.detachEncoderSink(glSurfaceView)
+                            runCatching { gyroRecorder?.stop() }
+                            gyroRecorder = null
+                            runCatching { recorder.stop() }
+                            logVideoRecorder = null
+                            runCatching { localPendingFile?.delete() }
+                            runCatching { safDoc?.delete() }
+                            runCatching { File(clipsDir, jsonFilename).delete() }
+                            runCatching { File(clipsDir, "$stem.gcsv").delete() }
+                            logVideoPendingFile = null
+                            logVideoSafDoc = null
+                            logVideoSafDir = null
+                            logVideoTargetFilename = null
+                            logVideoJsonFilename = null
+                            uiState = uiState.copy(isRecording = false, activeRecordingMode = null)
+                            if (useHdr && !forceSdrFallback && encCap.h264Supported) {
+                                uiState = uiState.copy(appleHdrEnabled = false)
+                                persistMonitoringPrefs()
+                                showBanner("HDR not supported, recording SDR")
+                                renderState()
+                                startAppleVideoSession(forceSdrFallback = true)
+                            } else {
+                                showBanner("Encoder setup failed: $reason")
+                                renderState()
+                            }
+                        }
+                    }
+                },
                 onFrameEncoded = { recorder.noteFrameSubmitted() }
             ),
             glSurfaceView
@@ -7481,7 +7654,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         recordingZoomResetBtn.visibility = if (uiState.zoomRatio > 1.02f) View.VISIBLE else View.GONE
 
         val showEvComp = !clean && evCompBarVisible && uiState.autoExposure &&
-            !uiState.isRecording && uiState.homeSheetKind == HomeSheetKind.NONE
+            uiState.homeSheetKind == HomeSheetKind.NONE
         evCompContainer.visibility = if (showEvComp) View.VISIBLE else View.GONE
         if (showEvComp) {
             val (minStep, maxStep, stepEv) = currentAeCompBounds()
@@ -7639,6 +7812,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         // Mode Carousel
         modeSelectorRow.alpha = if (uiState.isRecording) 0.42f else 1.0f
         val updateModeItem = { tv: TextView, dot: View, mode: CaptureMode ->
+            if (tv.text?.toString() != mode.label) {
+                tv.text = mode.label
+            }
             val selected = uiState.captureMode == mode
             tv.setTextColor(
                 ContextCompat.getColor(

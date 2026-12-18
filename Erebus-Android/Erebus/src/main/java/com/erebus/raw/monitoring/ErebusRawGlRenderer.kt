@@ -86,6 +86,7 @@ data class EncoderSurfaceSink(
     val startMonoNs: Long,
     val targetFps: Double,
     val bitDepth: Int = 8,
+    val onSurfaceSetupFailed: ((String) -> Unit)? = null,
     val onFrameEncoded: (Long) -> Unit
 )
 
@@ -720,7 +721,12 @@ void main() {
     }
     vec2 pxCoord = sensorUv * vec2(uImageSize);
     vec3 camRgb = demosaicBilinear(pxCoord);
-    vec3 linearRec709 = max(vec3(0.0), uCamToSrgb * (camRgb * uWbGains));
+    // Green clips first but red/blue get white-balance gain, so clipped highlights go magenta.
+    // Where the sensor is nearly full, blend to neutral at the brightest channel.
+    vec3 camWb = camRgb * uWbGains;
+    float clipAmt = smoothstep(0.90, 0.99, max(camRgb.r, max(camRgb.g, camRgb.b)));
+    camWb = mix(camWb, vec3(max(camWb.r, max(camWb.g, camWb.b))), clipAmt);
+    vec3 linearRec709 = max(vec3(0.0), uCamToSrgb * camWb);
     if (uLtmPass == 1) {
         float y = dot(max(linearRec709 * uAppleExpComp, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
         float logY = log2(max(y, 1e-4));
@@ -946,6 +952,13 @@ void main() {
     private var firstEncoderSensorTsNs: Long = 0L
     private var lastEncoderPtsNs: Long = 0L
     private var encodedFrameCounter: Long = 0L
+    private var ltmHasValidBlur: Boolean = false
+    private var perfWindowStartNs: Long = 0L
+    private var perfDrawCount: Long = 0L
+    private var perfNewFrameCount: Long = 0L
+    private var perfEncodedCount: Long = 0L
+    private var perfDrawCpuNsSum: Long = 0L
+    private var perfEncRenderSwapNsSum: Long = 0L
 
     @Volatile
     private var nativeCamera: NativeCamera? = null
@@ -1130,6 +1143,7 @@ void main() {
         rawTextureHeight = 0
         lutUploaded = false
         haveValidFrame = false
+        ltmHasValidBlur = false
         lastFrameSequence = -1L
         lastOesEncoderSrcTsNs = 0L
         firstFrameNotified.set(false)
@@ -1148,6 +1162,7 @@ void main() {
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        val drawStartNs = System.nanoTime()
         val useOes = externalOesActive && oesProgramId != 0 && oesUniforms != null
         val activeProgram = if (useOes) oesProgramId else programId
         val activeUniforms = if (useOes) oesUniforms else rawUniforms
@@ -1214,8 +1229,12 @@ void main() {
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
 
-        // Stage A (1/16-res 240x135 GPU LTM): Pass 1 log2(Y) + Pass 2/3 separable 5-tap Gaussian blur
-        if (cfg.appleModeEnabled && ltmLumaFboId != 0 && ltmBlurTempFboId != 0 && ltmBlurFboId != 0 && ltmBlurProgramId != 0) {
+        // Stage A (1/16-res 240x135 GPU LTM): only re-run when a new camera frame arrives (or first LTM draw)
+        if (!cfg.appleModeEnabled) {
+            ltmHasValidBlur = false
+        } else if ((newFrameArrived || !ltmHasValidBlur) &&
+            ltmLumaFboId != 0 && ltmBlurTempFboId != 0 && ltmBlurFboId != 0 && ltmBlurProgramId != 0
+        ) {
             GLES30.glUseProgram(activeProgram)
             bindCommonUniforms(activeUniforms, cfg, effectiveRot, useOes)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -1245,6 +1264,7 @@ void main() {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, ltmBlurFboId)
             GLES30.glViewport(0, 0, LTM_WIDTH, LTM_HEIGHT)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            ltmHasValidBlur = true
         }
 
         // Screen preview renders SDR AgX when HDR HLG is enabled so SDR displays never look washed out
@@ -1330,6 +1350,44 @@ void main() {
                 renderActiveEncoderFrameIfReady(cfg, effectiveRot, frameTsNs, useOes)
             }
         }
+
+        if (cfg.appleModeEnabled || activeEncoderSink != null) {
+            val nowNs = System.nanoTime()
+            if (perfWindowStartNs == 0L) perfWindowStartNs = nowNs
+            perfDrawCount++
+            if (newFrameArrived) perfNewFrameCount++
+            perfDrawCpuNsSum += (nowNs - drawStartNs).coerceAtLeast(0L)
+            val elapsedNs = nowNs - perfWindowStartNs
+            if (elapsedNs >= 2_000_000_000L) {
+                val sec = elapsedNs / 1e9
+                val drawsS = perfDrawCount / sec
+                val newS = perfNewFrameCount / sec
+                val encS = perfEncodedCount / sec
+                val avgDrawMs = if (perfDrawCount > 0L) (perfDrawCpuNsSum / perfDrawCount) / 1e6 else 0.0
+                val avgEncMs = if (perfEncodedCount > 0L) (perfEncRenderSwapNsSum / perfEncodedCount) / 1e6 else 0.0
+                ErebusLogger.i(
+                    TAG,
+                    String.format(
+                        java.util.Locale.US,
+                        "APPLE perf: draws/s=%.1f, newFrames/s=%.1f, encoded/s=%.1f, avgDrawCpuMs=%.2f, avgEncRenderSwapMs=%.2f",
+                        drawsS, newS, encS, avgDrawMs, avgEncMs
+                    )
+                )
+                perfWindowStartNs = nowNs
+                perfDrawCount = 0L
+                perfNewFrameCount = 0L
+                perfEncodedCount = 0L
+                perfDrawCpuNsSum = 0L
+                perfEncRenderSwapNsSum = 0L
+            }
+        } else if (perfWindowStartNs != 0L) {
+            perfWindowStartNs = 0L
+            perfDrawCount = 0L
+            perfNewFrameCount = 0L
+            perfEncodedCount = 0L
+            perfDrawCpuNsSum = 0L
+            perfEncRenderSwapNsSum = 0L
+        }
     }
 
     private fun queryCurrentEgl14Config(display: EGLDisplay, ctx: EGLContext): Egl14Config? {
@@ -1344,20 +1402,36 @@ void main() {
     }
 
     private fun choose10BitEgl14Config(display: EGLDisplay): Egl14Config? {
-        val attrs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 10,
-            EGL14.EGL_GREEN_SIZE, 10,
-            EGL14.EGL_BLUE_SIZE, 10,
-            EGL14.EGL_ALPHA_SIZE, 2,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_NONE
+        val attempts = arrayOf(
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 10,
+                EGL14.EGL_GREEN_SIZE, 10,
+                EGL14.EGL_BLUE_SIZE, 10,
+                EGL14.EGL_ALPHA_SIZE, 2,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
+                0x3142, 1, // EGL_RECORDABLE_ANDROID
+                EGL14.EGL_NONE
+            ),
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 10,
+                EGL14.EGL_GREEN_SIZE, 10,
+                EGL14.EGL_BLUE_SIZE, 10,
+                EGL14.EGL_ALPHA_SIZE, 2,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                0x3142, 1, // EGL_RECORDABLE_ANDROID
+                EGL14.EGL_NONE
+            )
         )
         val num = IntArray(1)
         val configs = arrayOfNulls<Egl14Config>(1)
-        return if (EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, num, 0) && num[0] > 0) {
-            configs[0]
-        } else null
+        for (attrs in attempts) {
+            if (EGL14.eglChooseConfig(display, attrs, 0, configs, 0, 1, num, 0) && num[0] > 0 && configs[0] != null) {
+                return configs[0]
+            }
+        }
+        return null
     }
 
     private fun destroyEncoderEglSurface() {
@@ -1382,34 +1456,54 @@ void main() {
         val display = EGL14.eglGetCurrentDisplay()
         val ctx = EGL14.eglGetCurrentContext()
         if (display == EGL14.EGL_NO_DISPLAY || ctx == EGL14.EGL_NO_CONTEXT) {
-            ErebusLogger.w(TAG, "Cannot create encoder EGLSurface: no current EGL context")
+            val msg = "Cannot create encoder EGLSurface: no current EGL context"
+            ErebusLogger.e(TAG, msg)
+            activeEncoderSink = null
+            sink.onSurfaceSetupFailed?.invoke(msg)
             return
         }
         var chosenBitDepth = 8
-        var cfg = if (sink.bitDepth >= 10) choose10BitEgl14Config(display) else null
+        var cfg: Egl14Config? = null
         var sharedCtx10 = EGL14.EGL_NO_CONTEXT
-        if (cfg != null) {
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
-            val createdCtx = EGL14.eglCreateContext(display, cfg, ctx, ctxAttribs, 0)
-            if (createdCtx != null && createdCtx !== EGL14.EGL_NO_CONTEXT) {
-                sharedCtx10 = createdCtx
-                chosenBitDepth = 10
-            } else {
-                cfg = null
+        if (sink.bitDepth >= 10) {
+            val cfg10 = choose10BitEgl14Config(display)
+            if (cfg10 == null) {
+                val msg = "No 10-bit EGLConfig available for HDR encoder surface"
+                ErebusLogger.e(TAG, msg)
+                activeEncoderSink = null
+                sink.onSurfaceSetupFailed?.invoke(msg)
+                return
             }
-        }
-        if (cfg == null) {
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+            val createdCtx = EGL14.eglCreateContext(display, cfg10, ctx, ctxAttribs, 0)
+            if (createdCtx == null || createdCtx === EGL14.EGL_NO_CONTEXT) {
+                val msg = "10-bit EGLContext creation failed err=0x${Integer.toHexString(EGL14.eglGetError())}"
+                ErebusLogger.e(TAG, msg)
+                activeEncoderSink = null
+                sink.onSurfaceSetupFailed?.invoke(msg)
+                return
+            }
+            cfg = cfg10
+            sharedCtx10 = createdCtx
+            chosenBitDepth = 10
+        } else {
             cfg = queryCurrentEgl14Config(display, ctx)
-        }
-        if (cfg == null) {
-            ErebusLogger.w(TAG, "Cannot find matching EGLConfig for encoder surface")
-            return
+            if (cfg == null) {
+                val msg = "Cannot find matching EGLConfig for encoder surface"
+                ErebusLogger.e(TAG, msg)
+                activeEncoderSink = null
+                sink.onSurfaceSetupFailed?.invoke(msg)
+                return
+            }
         }
         val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
         val eglSurf = EGL14.eglCreateWindowSurface(display, cfg, sink.surface, surfaceAttribs, 0)
         if (eglSurf == null || eglSurf == EGL14.EGL_NO_SURFACE) {
             if (sharedCtx10 !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, sharedCtx10)
-            ErebusLogger.w(TAG, "eglCreateWindowSurface failed err=0x${Integer.toHexString(EGL14.eglGetError())}")
+            val msg = "eglCreateWindowSurface failed err=0x${Integer.toHexString(EGL14.eglGetError())}"
+            ErebusLogger.e(TAG, msg)
+            activeEncoderSink = null
+            sink.onSurfaceSetupFailed?.invoke(msg)
             return
         }
         encoderEglDisplay = display
@@ -1496,10 +1590,8 @@ void main() {
             EGL14.eglSwapBuffers(display, surf)
 
             encodedFrameCounter += 1L
-            if (encodedFrameCounter == 5L || encodedFrameCounter == 30L) {
-                val encMs = (System.nanoTime() - tEncStartNs) / 1e6
-                ErebusLogger.i(TAG, "APPLE/LOG encoder frame #$encodedFrameCounter render+swap=${"%.1f".format(encMs)} ms")
-            }
+            perfEncodedCount += 1L
+            perfEncRenderSwapNsSum += (System.nanoTime() - tEncStartNs).coerceAtLeast(0L)
             sink.onFrameEncoded(encodedFrameCounter)
         } finally {
             EGL14.eglMakeCurrent(display, origDraw, origRead, origCtx)

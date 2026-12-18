@@ -256,7 +256,13 @@ class HighSpeedLogCameraSession(
         }
     }
 
-    private fun createSession(camera: CameraDevice, surf: Surface, h: Handler) {
+    private fun createSession(
+        camera: CameraDevice,
+        surf: Surface,
+        h: Handler,
+        allowCompanion: Boolean = true
+    ) {
+        val usingCompanion = useConstrainedHighSpeed && allowCompanion && companionEncodeSurface != null
         val stateCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
                 if (closed) {
@@ -271,11 +277,13 @@ class HighSpeedLogCameraSession(
                     }
                     highSpeedSession = hs
                     if (applyRepeatingBurst(camera, hs, surf, h)) {
+                        ErebusLogger.i(TAG, "High-speed variant active: withCompanion=$usingCompanion")
                         onReady()
                     }
                 } else {
                     regularSession = session
                     if (applyRegularRepeating(camera, session, surf, h)) {
+                        ErebusLogger.i(TAG, "Regular OES variant active: fps=${config.fpsMax}")
                         onReady()
                     }
                 }
@@ -283,6 +291,14 @@ class HighSpeedLogCameraSession(
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 runCatching { session.close() }
+                if (!closed && usingCompanion) {
+                    ErebusLogger.w(TAG, "Constrained HFR configure with companion surface failed; retrying preview-only")
+                    runCatching { companionEncodeReader?.close() }
+                    companionEncodeReader = null
+                    companionEncodeSurface = null
+                    createSession(camera, surf, h, allowCompanion = false)
+                    return
+                }
                 if (!closed) {
                     onFailed("High-speed session configure failed (${config.width}x${config.height}@${config.fpsMax})")
                 }
@@ -290,7 +306,7 @@ class HighSpeedLogCameraSession(
         }
 
         runCatching {
-            val sessionSurfaces = if (useConstrainedHighSpeed) {
+            val sessionSurfaces = if (usingCompanion) {
                 listOfNotNull(surf, companionEncodeSurface)
             } else {
                 listOf(surf)
