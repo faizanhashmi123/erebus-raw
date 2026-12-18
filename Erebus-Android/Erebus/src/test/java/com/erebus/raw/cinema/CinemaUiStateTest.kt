@@ -360,4 +360,30 @@ class CinemaUiStateTest {
         val bothState = CinemaUiState(photoOutputFormat = PhotoOutputFormat.RAW_AND_JPEG)
         assertEquals(PhotoOutputFormat.RAW_AND_JPEG, bothState.effectiveBurstOutputFormat(hdrBracket = true))
     }
+
+    @Test
+    fun appleModeFpsResolutionsAndLooksMatchSpec() {
+        val appleState = CinemaUiState(
+            captureMode = CaptureMode.APPLE,
+            fps = 30.0
+        )
+        assertEquals(CaptureMode.APPLE, CaptureMode.valueOf("APPLE"))
+        assertEquals(listOf(24.0, 30.0), DynamicCapabilityResolver.availableFpsFor(appleState, null))
+        assertEquals(NormalVideoResolution.UHD_4K, appleState.appleVideoResolution)
+        assertEquals("4K", appleState.formatResolutionChipLabel())
+        assertEquals(
+            listOf(NormalVideoResolution.FHD_1080, NormalVideoResolution.UHD_4K),
+            NormalVideoResolution.entries
+        )
+        assertTrue(DynamicCapabilityResolver.availableCurvesFor(CaptureMode.APPLE).isEmpty())
+        assertEquals(
+            listOf("Natural", "Rich", "Warm"),
+            AppleLookPreset.entries.map { it.label }
+        )
+        assertEquals("Natural", appleState.homeTileDisplayValue(ParameterTile.LUT))
+        assertEquals(ControlStateKind.DEFAULT, appleState.controlState(ParameterTile.LUT))
+        val richState = appleState.copy(appleLookPreset = AppleLookPreset.RICH)
+        assertEquals("Rich", richState.homeTileDisplayValue(ParameterTile.LUT))
+        assertEquals(ControlStateKind.MANUAL, richState.controlState(ParameterTile.LUT))
+    }
 }

@@ -13,7 +13,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
+import android.hardware.HardwareBuffer
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
@@ -22,6 +24,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -43,6 +46,7 @@ class HighSpeedLogCameraSession(
     private val config: HighSpeedVideoConfig,
     private val sharedHandler: Handler? = null,
     private val useConstrainedHighSpeed: Boolean = true,
+    private val aeTargetFpsRanges: List<Pair<Int, Int>> = emptyList(),
     private val onReady: () -> Unit,
     private val onFailed: (String) -> Unit
 ) {
@@ -56,6 +60,8 @@ class HighSpeedLogCameraSession(
     private var regularSession: CameraCaptureSession? = null
     private var highSpeedSession: CameraConstrainedHighSpeedCaptureSession? = null
     private var outputSurface: Surface? = null
+    private var companionEncodeReader: ImageReader? = null
+    private var companionEncodeSurface: Surface? = null
     private var onClosedCallback: (() -> Unit)? = null
 
     @Volatile
@@ -78,6 +84,8 @@ class HighSpeedLogCameraSession(
     private var awbLocked = false
     @Volatile
     private var exposureCompSteps = 0
+    @Volatile
+    private var flashTorchEnabled = false
 
     @SuppressLint("MissingPermission")
     fun start(surfaceTexture: SurfaceTexture) {
@@ -93,6 +101,28 @@ class HighSpeedLogCameraSession(
 
         val surf = Surface(surfaceTexture)
         outputSurface = surf
+        // Qualcomm CamX selects PreviewVideoHFRNo3ANoPreview (which disables 3A and leaves ~0.09ms black frames)
+        // when SESSION_HIGH_SPEED only has a preview surface. Adding a private USAGE_VIDEO_ENCODE drain
+        // ImageReader triggers full PreviewVideoHFR with active AE/AWB/AF and zero codec overhead.
+        val encReader = if (useConstrainedHighSpeed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                ImageReader.newInstance(
+                    config.width,
+                    config.height,
+                    ImageFormat.PRIVATE,
+                    4,
+                    HardwareBuffer.USAGE_VIDEO_ENCODE
+                ).apply {
+                    setOnImageAvailableListener({ r ->
+                        runCatching { r.acquireLatestImage()?.close() }
+                    }, h)
+                }
+            }.onFailure { err ->
+                ErebusLogger.w(TAG, "Companion encode ImageReader unavailable: ${err.message}")
+            }.getOrNull()
+        } else null
+        companionEncodeReader = encReader
+        companionEncodeSurface = encReader?.surface
 
         val mgr = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
         if (mgr == null) {
@@ -120,6 +150,9 @@ class HighSpeedLogCameraSession(
                             if (cameraDevice === camera) cameraDevice = null
                             runCatching { outputSurface?.release() }
                             outputSurface = null
+                            runCatching { companionEncodeReader?.close() }
+                            companionEncodeReader = null
+                            companionEncodeSurface = null
                             onClosedCallback?.invoke()
                             onClosedCallback = null
                             ownedThread?.quitSafely()
@@ -127,15 +160,19 @@ class HighSpeedLogCameraSession(
                         }
 
                         override fun onDisconnected(camera: CameraDevice) {
+                            val wasClosed = closed
+                            closed = true
                             runCatching { camera.close() }
-                            if (!closed) {
+                            if (!wasClosed) {
                                 onFailed("High-speed camera disconnected")
                             }
                         }
 
                         override fun onError(camera: CameraDevice, error: Int) {
+                            val wasClosed = closed
+                            closed = true
                             runCatching { camera.close() }
-                            if (!closed) {
+                            if (!wasClosed) {
                                 onFailed("High-speed camera error ($error)")
                             }
                         }
@@ -158,8 +195,10 @@ class HighSpeedLogCameraSession(
         oisEnabled: Boolean,
         aeLocked: Boolean,
         awbLocked: Boolean,
-        exposureCompSteps: Int = 0
+        exposureCompSteps: Int = 0,
+        flashTorchEnabled: Boolean = false
     ) {
+        if (closed) return
         this.autoExposure = autoExposure
         this.iso = iso
         this.exposureNs = exposureNs
@@ -169,6 +208,7 @@ class HighSpeedLogCameraSession(
         this.aeLocked = aeLocked
         this.awbLocked = awbLocked
         this.exposureCompSteps = exposureCompSteps
+        this.flashTorchEnabled = flashTorchEnabled
         val dev = cameraDevice ?: return
         val hs = highSpeedSession
         val reg = regularSession
@@ -176,17 +216,17 @@ class HighSpeedLogCameraSession(
         val surf = outputSurface ?: return
         val h = handler ?: return
         h.post {
-            if (!closed) {
-                if (hs != null) applyRepeatingBurst(dev, hs, surf, h)
-                else if (reg != null) applyRegularRepeating(dev, reg, surf, h)
+            if (!closed && cameraDevice === dev) {
+                if (hs != null && highSpeedSession === hs) applyRepeatingBurst(dev, hs, surf, h)
+                else if (reg != null && regularSession === reg) applyRegularRepeating(dev, reg, surf, h)
             }
         }
     }
 
     fun close(onClosed: (() -> Unit)? = null) {
+        closed = true
         val h = handler
         if (h == null) {
-            closed = true
             onClosed?.invoke()
             return
         }
@@ -205,6 +245,9 @@ class HighSpeedLogCameraSession(
             } else {
                 runCatching { outputSurface?.release() }
                 outputSurface = null
+                runCatching { companionEncodeReader?.close() }
+                companionEncodeReader = null
+                companionEncodeSurface = null
                 onClosedCallback?.invoke()
                 onClosedCallback = null
                 ownedThread?.quitSafely()
@@ -247,18 +290,23 @@ class HighSpeedLogCameraSession(
         }
 
         runCatching {
+            val sessionSurfaces = if (useConstrainedHighSpeed) {
+                listOfNotNull(surf, companionEncodeSurface)
+            } else {
+                listOf(surf)
+            }
             if (useConstrainedHighSpeed) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val cfg = SessionConfiguration(
                         SessionConfiguration.SESSION_HIGH_SPEED,
-                        listOf(OutputConfiguration(surf)),
+                        sessionSurfaces.map { OutputConfiguration(it) },
                         { r -> h.post(r) },
                         stateCallback
                     )
                     camera.createCaptureSession(cfg)
                 } else {
                     @Suppress("DEPRECATION")
-                    camera.createConstrainedHighSpeedCaptureSession(listOf(surf), stateCallback, h)
+                    camera.createConstrainedHighSpeedCaptureSession(sessionSurfaces, stateCallback, h)
                 }
             } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -285,17 +333,30 @@ class HighSpeedLogCameraSession(
         surf: Surface,
         h: Handler
     ): Boolean {
-        val ranges = listOf(
-            Range(config.fpsMax, config.fpsMax),
-            Range(config.fpsMin, config.fpsMax),
-            Range(30, config.fpsMax)
-        )
+        val candidates = ArrayList<Range<Int>>()
+        candidates.add(Range(config.fpsMax, config.fpsMax))
+        candidates.add(Range(config.fpsMin, config.fpsMax))
+        aeTargetFpsRanges
+            .filter { it.second >= config.fpsMax }
+            .sortedWith(compareBy<Pair<Int, Int>>({ it.second - config.fpsMax }, { it.second - it.first }))
+            .forEach { candidates.add(Range(it.first, it.second)) }
+        candidates.add(Range(30, config.fpsMax.coerceAtLeast(30)))
+        if (aeTargetFpsRanges.isNotEmpty()) {
+            val highest = aeTargetFpsRanges.maxByOrNull { it.second }!!
+            candidates.add(Range(highest.first, highest.second))
+        }
+        val ranges = candidates.distinct()
         for (fpsRange in ranges) {
             val ok = runCatching {
                 if (closed) return false
                 val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                 builder.addTarget(surf)
+                companionEncodeSurface?.let { builder.addTarget(it) }
                 builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (flashTorchEnabled) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
+                )
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                 if (autoExposure) {
                     builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
@@ -326,6 +387,8 @@ class HighSpeedLogCameraSession(
                 session.setRepeatingRequest(builder.build(), null, h)
                 ErebusLogger.i(TAG, "Standard OES video active: ${config.width}x${config.height} range=[${fpsRange.lower},${fpsRange.upper}]")
                 true
+            }.onFailure { err ->
+                ErebusLogger.w(TAG, "applyRegularRepeating range=$fpsRange failed: ${err.message}")
             }.getOrDefault(false)
             if (ok) return true
         }
@@ -350,7 +413,12 @@ class HighSpeedLogCameraSession(
                 if (closed) return false
                 val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                 builder.addTarget(surf)
+                companionEncodeSurface?.let { builder.addTarget(it) }
                 builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    if (flashTorchEnabled) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
+                )
                 builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                 if (autoExposure) {
                     builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
@@ -383,7 +451,10 @@ class HighSpeedLogCameraSession(
                 session.setRepeatingBurst(burst, null, h)
                 ErebusLogger.i(TAG, "High-speed burst active: ${config.width}x${config.height} range=[${fpsRange.lower},${fpsRange.upper}]")
                 true
+            }.onFailure { err ->
+                ErebusLogger.w(TAG, "applyRepeatingBurst range=$fpsRange failed: ${err.message}")
             }.getOrDefault(false)
+            if (closed) return false
             if (ok) return true
         }
         if (!closed) {

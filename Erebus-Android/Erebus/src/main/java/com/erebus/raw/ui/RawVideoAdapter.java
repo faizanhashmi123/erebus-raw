@@ -388,7 +388,8 @@ public class RawVideoAdapter extends RecyclerView.Adapter<RawVideoAdapter.ViewHo
                         int n;
                         while ((n = is.read(tmp)) > 0) buf.write(tmp, 0, n);
                         JSONObject obj = new JSONObject(buf.toString(StandardCharsets.UTF_8.name()));
-                        if ("NORMAL".equalsIgnoreCase(obj.optString("mode", ""))) {
+                        String modeStr = obj.optString("mode", "");
+                        if ("NORMAL".equalsIgnoreCase(modeStr) || "APPLE".equalsIgnoreCase(modeStr)) {
                             isNormalMode = true;
                         }
                         curveLabel = obj.optString("logCurveLabel", curveLabel);

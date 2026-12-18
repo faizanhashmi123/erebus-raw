@@ -55,7 +55,9 @@ object ThermalBatteryGuard {
             )
         }
 
-        if (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || batteryTempC >= 46.0f) {
+        if ((thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE && (isRecording || batteryTempC >= 45.0f)) ||
+            batteryTempC >= 46.0f
+        ) {
             val lowerFps = if (currentFps > 24.5) 24.0 else null
             val needCompression = !losslessCompression
             if (lowerFps != null || needCompression) {

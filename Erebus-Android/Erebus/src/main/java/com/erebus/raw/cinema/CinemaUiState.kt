@@ -95,7 +95,8 @@ enum class CaptureMode(val label: String) {
     RAW_PHOTO("RAW PHOTO"),
     RAW_VIDEO("RAW VIDEO"),
     LOG_VIDEO("LOG VIDEO"),
-    NORMAL("NORMAL")
+    NORMAL("NORMAL"),
+    APPLE("APPLE")
 }
 
 enum class PhotoResolutionMode(val label: String, val badgeSuffix: String) {
@@ -237,6 +238,23 @@ enum class NormalVideoResolution(val label: String, val targetLongEdge: Int) {
     UHD_4K("4K", 3840)
 }
 
+enum class AppleLookPreset(
+    val id: String,
+    val label: String,
+    val contrast: Float,
+    val satBoost: Float,
+    val warmth: Float
+) {
+    NATURAL("natural", "Natural", 1.00f, 1.00f, 0.00f),
+    RICH("rich", "Rich", 1.08f, 1.06f, 0.00f),
+    WARM("warm", "Warm", 1.02f, 1.02f, 0.04f);
+
+    companion object {
+        fun fromId(id: String?): AppleLookPreset =
+            entries.firstOrNull { it.id == id } ?: NATURAL
+    }
+}
+
 enum class LogBitratePreset(val label: String, val mbps: Int) {
     AUTO("Auto", 0),
     MBPS_25("25 Mbps", 25),
@@ -249,6 +267,12 @@ enum class RawQualityTier(val label: String, val detail: String, val losslessCom
     HIGH("High", "Full RAW Uncompressed", false, false),
     MEDIUM("Medium", "Full RAW Lossless", true, false),
     LOW("Low", "2x2 Binned Lossless", true, true)
+}
+
+enum class FlashMode(val id: String, val label: String) {
+    OFF("OFF", "Off"),
+    ON("ON", "Flash"),
+    TORCH("TORCH", "Torch")
 }
 
 /**
@@ -311,6 +335,9 @@ object CameraOrientationMath {
 object DynamicCapabilityResolver {
 
     fun availableFpsFor(state: CinemaUiState, capability: DeviceCapabilityReport?): List<Double> {
+        if (state.captureMode == CaptureMode.APPLE) {
+            return listOf(24.0, 30.0)
+        }
         val activeCam = capability?.cameras?.firstOrNull { it.cameraId == state.cameraId }
         val baseList = ExposureMath.STANDARD_CINEMA_FPS
         if (state.useFakeCamera || activeCam == null) {
@@ -369,6 +396,7 @@ object DynamicCapabilityResolver {
     fun availableCurvesFor(mode: CaptureMode): List<PreviewCurve> = when (mode) {
         CaptureMode.RAW_PHOTO -> emptyList()
         CaptureMode.NORMAL -> listOf(PreviewCurve.REC709)
+        CaptureMode.APPLE -> emptyList()
         CaptureMode.RAW_VIDEO, CaptureMode.LOG_VIDEO -> PreviewCurve.entries
     }
 
@@ -510,9 +538,13 @@ data class CinemaUiState(
     val normalVideoResolution: NormalVideoResolution = NormalVideoResolution.UHD_4K,
     val normalFilterEnabled: Boolean = false,
     val selectedNormalFilterId: String = "standard",
+    val appleVideoResolution: NormalVideoResolution = NormalVideoResolution.UHD_4K,
+    val appleHdrEnabled: Boolean = true,
+    val appleLookPreset: AppleLookPreset = AppleLookPreset.NATURAL,
     val zoomRatio: Float = 1.0f,
     val exposureCompSteps: Int = 0,
-    val audioLevelNorm: Float = 0f
+    val audioLevelNorm: Float = 0f,
+    val flashMode: FlashMode = FlashMode.OFF
 ) {
     fun effectiveBurstOutputFormat(hdrBracket: Boolean): PhotoOutputFormat =
         if (hdrBracket && photoOutputFormat == PhotoOutputFormat.RAW) {
@@ -529,7 +561,13 @@ data class CinemaUiState(
         } else {
             String.format(Locale.US, "%.2fp", fps)
         }
-        val bitLabel = "${if (captureMode == CaptureMode.NORMAL) 8 else bitsPerPixel}-bit"
+        val bitLabel = "${
+            when (captureMode) {
+                CaptureMode.NORMAL -> 8
+                CaptureMode.APPLE -> if (appleHdrEnabled) 10 else 8
+                else -> bitsPerPixel
+            }
+        }-bit"
         val modePrefix = when {
             useFakeCamera && isRecording -> "SIM · REC"
             useFakeCamera -> "NO RAW · SIM"
@@ -537,6 +575,7 @@ data class CinemaUiState(
             captureMode == CaptureMode.RAW_PHOTO -> "PHOTO"
             captureMode == CaptureMode.LOG_VIDEO -> "LOG"
             captureMode == CaptureMode.NORMAL -> "STD"
+            captureMode == CaptureMode.APPLE -> if (appleHdrEnabled) "HLG" else "SDR"
             else -> "RAW"
         }
         return if (captureMode == CaptureMode.RAW_PHOTO && !isRecording) {
@@ -594,6 +633,9 @@ data class CinemaUiState(
         }
         if (captureMode == CaptureMode.NORMAL) {
             return normalVideoResolution.label
+        }
+        if (captureMode == CaptureMode.APPLE) {
+            return appleVideoResolution.label
         }
         return when {
             width >= 3800 -> "4K"
@@ -665,6 +707,7 @@ data class CinemaUiState(
                 lutEnabled && lutName != "OFF" -> lutName
                 else -> "Standard"
             }
+            captureMode == CaptureMode.APPLE -> appleLookPreset.label
             lutEnabled && lutName != "OFF" -> lutName
             else -> previewCurve.label.uppercase(Locale.US)
         }
@@ -683,6 +726,7 @@ data class CinemaUiState(
                 lutEnabled && lutName != "OFF" -> lutName
                 else -> "Standard"
             }
+            captureMode == CaptureMode.APPLE -> appleLookPreset.label
             lutEnabled && lutName != "OFF" -> lutName
             else -> previewCurve.label
         }
@@ -723,6 +767,8 @@ data class CinemaUiState(
                 if (photoFilterEnabled) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
             captureMode == CaptureMode.NORMAL ->
                 if (normalFilterEnabled || lutEnabled) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
+            captureMode == CaptureMode.APPLE ->
+                if (appleLookPreset != AppleLookPreset.NATURAL) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
             else ->
                 if (lutEnabled || previewCurve != PreviewCurve.DEFAULT_LOG) ControlStateKind.MANUAL else ControlStateKind.DEFAULT
         }
@@ -834,6 +880,7 @@ data class CinemaUiState(
             ParameterTile.LUT -> when (captureMode) {
                 CaptureMode.RAW_PHOTO -> copy(photoFilterEnabled = false)
                 CaptureMode.NORMAL -> copy(normalFilterEnabled = false, selectedNormalFilterId = "standard", lutEnabled = false)
+                CaptureMode.APPLE -> copy(appleLookPreset = AppleLookPreset.NATURAL, lutEnabled = false)
                 else -> copy(lutEnabled = false, monitorAsRec709 = false, previewCurve = PreviewCurve.DEFAULT_LOG)
             }
             ParameterTile.MONITOR -> copy(

@@ -90,7 +90,8 @@ object CameraCapabilityProbe {
         val aeCompMax: Int = 0,
         val aeCompStep: Float = 0f,
         val maxAeRegions: Int = 0,
-        val maxAfRegions: Int = 0
+        val maxAfRegions: Int = 0,
+        val flashAvailable: Boolean = false
     )
 
     fun evaluateCameraSnapshot(snapshot: RawCameraSnapshot): CameraDeviceCapability {
@@ -214,7 +215,8 @@ object CameraCapabilityProbe {
             aeCompMax = snapshot.aeCompMax,
             aeCompStep = snapshot.aeCompStep,
             maxAeRegions = snapshot.maxAeRegions,
-            maxAfRegions = snapshot.maxAfRegions
+            maxAfRegions = snapshot.maxAfRegions,
+            flashAvailable = snapshot.flashAvailable
         )
     }
 
@@ -664,6 +666,7 @@ object CameraCapabilityProbe {
         val aeCompStepFloat = aeCompStepRational?.toFloat() ?: 0f
         val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
         val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
 
         return RawCameraSnapshot(
             cameraId = camId,
@@ -710,7 +713,8 @@ object CameraCapabilityProbe {
             aeCompMax = aeCompRange?.upper ?: 0,
             aeCompStep = aeCompStepFloat,
             maxAeRegions = maxAeRegions,
-            maxAfRegions = maxAfRegions
+            maxAfRegions = maxAfRegions,
+            flashAvailable = flashAvailable
         )
     }
 

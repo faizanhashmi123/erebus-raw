@@ -297,7 +297,13 @@ public class VideoEntry implements Cloneable {
                 sb.append(fpsStr);
             }
             if (sb.length() > 0) sb.append(" · ");
-            sb.append("H.264");
+            if (name != null && name.contains("_APPLE_HLG10")) {
+                sb.append("HLG 10-bit");
+            } else if (name != null && name.contains("_APPLE_SDR")) {
+                sb.append("SDR");
+            } else {
+                sb.append("H.264");
+            }
             return sb.toString();
         }
         String kind = isLogVideo ? "LOG" : "RAW";
@@ -323,6 +329,11 @@ public class VideoEntry implements Cloneable {
             return companionPreviewUri != null ? "DNG + JPEG" : "DNG";
         }
         if (isNormalVideo) {
+            if (name != null && name.contains("_APPLE_HLG10")) {
+                return "HLG 10-bit";
+            } else if (name != null && name.contains("_APPLE_SDR")) {
+                return "SDR";
+            }
             return (logCurveLabel != null && !logCurveLabel.isEmpty() && !"Standard".equalsIgnoreCase(logCurveLabel))
                     ? ("H.264 · " + logCurveLabel)
                     : "H.264";

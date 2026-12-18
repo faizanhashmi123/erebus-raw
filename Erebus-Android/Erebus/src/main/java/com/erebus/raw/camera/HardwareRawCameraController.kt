@@ -59,7 +59,9 @@ data class CameraControlParams(
     val screenOrientationCode: Int = 0,
     val focusRegionNormX: Float = -1f,
     val focusRegionNormY: Float = -1f,
-    val tapRegionCwRotationDeg: Int = 0
+    val tapRegionCwRotationDeg: Int = 0,
+    val flashTorchEnabled: Boolean = false,
+    val enableFaceDetect: Boolean = false
 )
 
 /**
@@ -77,7 +79,8 @@ class HardwareRawCameraController(
     private val onSwitchStarted: (LensSwitchTarget) -> Unit,
     private val onFatalCameraError: (String) -> Unit,
     private val onExposureUpdate: (iso: Int, exposureNs: Long, focusDiopters: Float) -> Unit,
-    private val onNativeFrameAvailable: () -> Unit
+    private val onNativeFrameAvailable: () -> Unit,
+    private val onFaceUpdate: ((valid: Boolean, cx: Float, cy: Float, rx: Float, ry: Float) -> Unit)? = null
 ) {
     companion object {
         private const val TAG = "ErebusLens"
@@ -614,7 +617,10 @@ class HardwareRawCameraController(
             builder.addTarget(surf)
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-            builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (p.flashTorchEnabled) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
+            )
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
 
@@ -629,7 +635,7 @@ class HardwareRawCameraController(
                     modes?.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true
                 }.getOrDefault(false)
             }
-            if (supportsFace && !p.focusForVideo) {
+            if (supportsFace && (!p.focusForVideo || p.enableFaceDetect)) {
                 builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
             } else {
                 builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)
@@ -855,6 +861,16 @@ class HardwareRawCameraController(
                     faceCount++
                 }
             }
+        }
+
+        if (faceCount > 0) {
+            val l = faceNormScratch[0]
+            val t = faceNormScratch[1]
+            val r = faceNormScratch[2]
+            val b = faceNormScratch[3]
+            onFaceUpdate?.invoke(true, (l + r) * 0.5f, (t + b) * 0.5f, ((r - l) * 0.5f).coerceAtLeast(0.02f), ((b - t) * 0.5f).coerceAtLeast(0.02f))
+        } else {
+            onFaceUpdate?.invoke(false, 0.5f, 0.5f, 0.1f, 0.1f)
         }
 
         activeNativeCamera?.pushJavaCaptureMetadata(

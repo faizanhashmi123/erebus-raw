@@ -111,6 +111,12 @@ class LogVideoRecorder {
     private var lastSubmittedWallNs = 0L
     @Volatile
     private var targetFpsForDrops = 24.0
+    @Volatile
+    private var configuredColorStandard = -1
+    @Volatile
+    private var configuredColorTransfer = -1
+    @Volatile
+    private var configuredColorRange = -1
     private data class QueuedSample(val isVideo: Boolean, val data: ByteArray, val info: MediaCodec.BufferInfo)
     private val preMuxQueue = ArrayList<QueuedSample>(64)
 
@@ -135,6 +141,9 @@ class LogVideoRecorder {
         droppedFramesCount.set(0L)
         writeError.set(false)
         lastSubmittedWallNs = 0L
+        configuredColorStandard = -1
+        configuredColorTransfer = -1
+        configuredColorRange = -1
         targetFpsForDrops = fps.coerceAtLeast(1.0)
 
         // 16-pixel alignment required by Qualcomm HEVC Main10 hardware encoder
@@ -184,12 +193,17 @@ class LogVideoRecorder {
                         setInteger(MediaFormat.KEY_FRAME_RATE, fpsInt)
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                         setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                        configuredColorRange = MediaFormat.COLOR_RANGE_LIMITED
                         if (curve == PreviewCurve.REC709) {
                             setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                             setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                            configuredColorStandard = MediaFormat.COLOR_STANDARD_BT709
+                            configuredColorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
                         } else if (curve == PreviewCurve.HLG) {
                             setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                             setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                            configuredColorStandard = MediaFormat.COLOR_STANDARD_BT2020
+                            configuredColorTransfer = MediaFormat.COLOR_TRANSFER_HLG
                         }
                     }
                     val c = if (!chosenName.isNullOrBlank()) {
@@ -268,12 +282,16 @@ class LogVideoRecorder {
             bitDepth = 8
             val avcFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, (bitrate * 0.85).toInt())
+                setInteger(MediaFormat.KEY_BIT_RATE, if (requestedBitrateMbps > 0) bitrate else (bitrate * 0.85).toInt())
                 setInteger(MediaFormat.KEY_FRAME_RATE, fpsInt)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                configuredColorRange = MediaFormat.COLOR_RANGE_LIMITED
                 if (curve == PreviewCurve.REC709) {
                     setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
                     setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    configuredColorStandard = MediaFormat.COLOR_STANDARD_BT709
+                    configuredColorTransfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
                 }
             }
             val c = if (!chosenName.isNullOrBlank()) {
@@ -516,7 +534,15 @@ class LogVideoRecorder {
                         retriesAfterStop = 0
                         synchronized(muxerLock) {
                             if (videoTrackIndex < 0) {
-                                videoTrackIndex = muxer?.addTrack(codec.outputFormat) ?: -1
+                                val outFmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    MediaFormat(codec.outputFormat)
+                                } else {
+                                    codec.outputFormat
+                                }
+                                if (configuredColorStandard >= 0) outFmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, configuredColorStandard)
+                                if (configuredColorTransfer >= 0) outFmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, configuredColorTransfer)
+                                if (configuredColorRange >= 0) outFmt.setInteger(MediaFormat.KEY_COLOR_RANGE, configuredColorRange)
+                                videoTrackIndex = muxer?.addTrack(outFmt) ?: -1
                                 maybeStartMuxerLocked()
                             }
                         }

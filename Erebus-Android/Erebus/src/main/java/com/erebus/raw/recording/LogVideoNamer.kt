@@ -100,6 +100,11 @@ object LogVideoNamer {
         return Triple(fullStem, "$fullStem.mp4", "$fullStem.json")
     }
 
+    fun buildAppleFilenames(clipPrefix: String, hdrHlg: Boolean): Triple<String, String, String> {
+        val fullStem = if (hdrHlg) "${clipPrefix}_APPLE_HLG10" else "${clipPrefix}_APPLE_SDR"
+        return Triple(fullStem, "$fullStem.mp4", "$fullStem.json")
+    }
+
     fun buildBaseAndFilenames(
         clipPrefix: String,
         curveToken: String,

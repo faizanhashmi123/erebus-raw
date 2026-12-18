@@ -224,6 +224,19 @@
             android:layout_height="1dp"
             android:layout_weight="1" />
 
+        <ImageButton
+            android:id="@+id/flashToggleBtn"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_erebus_pill"
+            android:contentDescription="Flash or Torch"
+            android:padding="8dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_erebus_flash_off"
+            app:tint="@color/erebus_text_secondary"
+            android:visibility="gone" />
+
         <!-- Storage Remaining + Battery / Thermal Telemetry -->
         <LinearLayout
             android:id="@+id/storageStatusGroup"
@@ -806,6 +819,27 @@
                 android:visibility="gone" />
         </LinearLayout>
 
+        <!-- Quick Zoom Pill (works in Photo & Video before and during recording) -->
+        <TextView
+            android:id="@+id/zoomPillBtn"
+            style="@style/Erebus.Text.Caption"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:minHeight="34dp"
+            android:minWidth="46dp"
+            android:layout_gravity="bottom|end"
+            android:layout_marginEnd="12dp"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/bg_erebus_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="1.0x"
+            android:textColor="@color/erebus_text_primary"
+            android:textStyle="bold" />
+
         <!-- HUD Restore Hint when overlays hidden by swipe up/down -->
         <TextView
             android:id="@+id/cleanFeedExitHint"
@@ -1359,6 +1393,34 @@
 
             <View
                 android:id="@+id/modeNormalDot"
+                android:layout_width="4dp"
+                android:layout_height="4dp"
+                android:layout_marginTop="3dp"
+                android:background="@drawable/baseline_circle_24"
+                android:backgroundTint="@color/erebus_amber"
+                android:visibility="invisible" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/modeAppleWrap"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp">
+
+            <TextView
+                android:id="@+id/modeAppleBtn"
+                style="@style/Erebus.Text.ModeLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="APPLE" />
+
+            <View
+                android:id="@+id/modeAppleDot"
                 android:layout_width="4dp"
                 android:layout_height="4dp"
                 android:layout_marginTop="3dp"
