@@ -639,11 +639,15 @@ precision highp float;
 precision highp int;
 precision highp usampler2D;
 precision highp sampler3D;
+precision highp sampler2D;
 
 in vec2 vUv;
 out vec4 fragColor;
 
 uniform usampler2D uRawTex;
+uniform sampler2D uQuadTex;   // half-res RGBA16F: Bayer quads already unpacked + CFA-sorted
+uniform int uQuadPrepass;     // 1 = this draw only builds uQuadTex
+uniform int uUseQuadTex;      // 1 = demosaic by one bilinear fetch of uQuadTex
 """ + SHARED_UNIFORMS_AND_MATH_GLSL + """
 
 float readNormBayer(int x, int y) {
@@ -698,6 +702,10 @@ vec3 sampleQuad(int ex, int ey) {
 }
 
 vec3 demosaicBilinear(vec2 pxCoord) {
+    if (uUseQuadTex == 1) {
+        // Same maths as the 4x sampleQuad() below (bilinear between quad centres), but 1 fetch instead of 32.
+        return texture(uQuadTex, pxCoord / vec2(uImageSize)).rgb;
+    }
     vec2 quadPos = pxCoord * 0.5 - vec2(0.5);
     vec2 base = floor(quadPos);
     vec2 f = clamp(quadPos - base, 0.0, 1.0);
@@ -712,6 +720,11 @@ vec3 demosaicBilinear(vec2 pxCoord) {
 }
 
 void main() {
+    if (uQuadPrepass == 1) {
+        ivec2 qc = ivec2(gl_FragCoord.xy);
+        fragColor = vec4(sampleQuad(qc.x * 2, qc.y * 2), 1.0);
+        return;
+    }
     vec2 sensorUv;
     if (uLtmPass == 1) {
         sensorUv = clamp(vUv, 0.0, 0.9999);
@@ -931,6 +944,9 @@ void main() {
         val uAppleFaceValidLoc = GLES30.glGetUniformLocation(prog, "uAppleFaceValid")
         val uAppleFaceRectLoc = GLES30.glGetUniformLocation(prog, "uAppleFaceRect")
         val uAppleFaceGainLoc = GLES30.glGetUniformLocation(prog, "uAppleFaceGain")
+        val uQuadTexLoc = GLES30.glGetUniformLocation(prog, "uQuadTex")
+        val uQuadPrepassLoc = GLES30.glGetUniformLocation(prog, "uQuadPrepass")
+        val uUseQuadTexLoc = GLES30.glGetUniformLocation(prog, "uUseQuadTex")
     }
 
     private val configRef = AtomicReference(GlMonitoringConfig())
@@ -953,6 +969,13 @@ void main() {
     private var lastEncoderPtsNs: Long = 0L
     private var encodedFrameCounter: Long = 0L
     private var ltmHasValidBlur: Boolean = false
+    private var quadTexId: Int = 0
+    private var quadFboId: Int = 0
+    private var quadW: Int = 0
+    private var quadH: Int = 0
+    private var quadHasFrame: Boolean = false
+    private var quadFailed: Boolean = false
+    private var quadActive: Boolean = false
     private var perfWindowStartNs: Long = 0L
     private var perfDrawCount: Long = 0L
     private var perfNewFrameCount: Long = 0L
@@ -1144,6 +1167,12 @@ void main() {
         lutUploaded = false
         haveValidFrame = false
         ltmHasValidBlur = false
+        quadTexId = 0
+        quadFboId = 0
+        quadW = 0
+        quadH = 0
+        quadHasFrame = false
+        quadActive = false
         lastFrameSequence = -1L
         lastOesEncoderSrcTsNs = 0L
         firstFrameNotified.set(false)
@@ -1228,6 +1257,32 @@ void main() {
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
         GLES30.glEnableVertexAttribArray(1)
         GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+
+        // RAW fast path (APPLE only; change the condition to enable it for RAW video too):
+        // unpack + CFA-sort the Bayer data ONCE per frame into a half-res RGBA16F texture, so every later pass
+        // (LTM, screen, 4K encoder) does 1 bilinear fetch per pixel instead of 32 integer fetches.
+        val wantQuad = !useOes && cfg.appleModeEnabled && haveValidFrame &&
+            ensureQuadTarget(frameInts[0], frameInts[1])
+        if (wantQuad && (newFrameArrived || !quadHasFrame)) {
+            GLES30.glUseProgram(activeProgram)
+            bindCommonUniforms(activeUniforms, cfg, effectiveRot, useOes)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
+            GLES30.glUniform1i(activeUniforms.uSourceTexLoc, 0)
+            GLES30.glUniform1i(activeUniforms.uUseQuadTexLoc, 0)
+            GLES30.glUniform1i(activeUniforms.uQuadPrepassLoc, 1)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, quadFboId)
+            GLES30.glViewport(0, 0, quadW, quadH)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glUniform1i(activeUniforms.uQuadPrepassLoc, 0)
+            quadHasFrame = true
+        }
+        quadActive = wantQuad && quadHasFrame
+        if (quadActive) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, quadTexId)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        }
 
         // Stage A (1/16-res 240x135 GPU LTM): only re-run when a new camera frame arrives (or first LTM draw)
         if (!cfg.appleModeEnabled) {
@@ -1571,6 +1626,9 @@ void main() {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ltmBlurTexId)
             GLES30.glUniform1i(encUniforms.uLtmBlurTexLoc, 2)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, quadTexId)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glUniform1i(encUniforms.uScopeModeLoc, 0)
             val burnEncoderCrop = cfg.burnCropIntoExport && cfg.cropPreset != CropPreset.FULL
             GLES30.glUniform1i(encUniforms.uBurnCropLoc, if (burnEncoderCrop) 1 else 0)
@@ -1605,6 +1663,46 @@ void main() {
         } finally {
             EGL14.eglMakeCurrent(display, origDraw, origRead, origCtx)
         }
+    }
+
+    /** Creates / resizes the half-res RGBA16F target used by the RAW quad pre-pass. False = use the old slow path. */
+    private fun ensureQuadTarget(imgW: Int, imgH: Int): Boolean {
+        if (quadFailed) return false
+        val qw = imgW / 2
+        val qh = imgH / 2
+        if (qw < 16 || qh < 16) return false
+        if (quadTexId != 0 && quadFboId != 0 && qw == quadW && qh == quadH) return true
+        val ids = IntArray(1)
+        if (quadTexId == 0) {
+            GLES30.glGenTextures(1, ids, 0)
+            quadTexId = ids[0]
+        }
+        if (quadFboId == 0) {
+            GLES30.glGenFramebuffers(1, ids, 0)
+            quadFboId = ids[0]
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, quadTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, qw, qh, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, quadFboId)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, quadTexId, 0)
+        val ok = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) == GLES30.GL_FRAMEBUFFER_COMPLETE
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        if (!ok) {
+            quadFailed = true
+            ErebusLogger.w(TAG, "RGBA16F quad target not renderable; RAW quad pre-pass disabled (old demosaic path)")
+            return false
+        }
+        quadW = qw
+        quadH = qh
+        quadHasFrame = false
+        ErebusLogger.i(TAG, "RAW quad pre-pass target ${qw}x${qh} RGBA16F ready")
+        return true
     }
 
     private fun uploadRawTexture() {
@@ -1727,6 +1825,8 @@ void main() {
         GLES30.glUniform1i(u.uAppleModeLoc, if (cfg.appleModeEnabled) 1 else 0)
         GLES30.glUniform1i(u.uAppleHdrHlgLoc, if (cfg.appleHdrHlg) 1 else 0)
         GLES30.glUniform1i(u.uLtmFloatLoc, if (ltmUseFloatFbo) 1 else 0)
+        GLES30.glUniform1i(u.uUseQuadTexLoc, if (quadActive) 1 else 0)
+        GLES30.glUniform1i(u.uQuadTexLoc, 3)
         GLES30.glUniform1f(u.uAppleExpCompLoc, cfg.appleExpCompGain)
         GLES30.glUniform1f(u.uAppleContrastLoc, cfg.appleContrast)
         GLES30.glUniform1f(u.uAppleSatBoostLoc, cfg.appleSatBoost)

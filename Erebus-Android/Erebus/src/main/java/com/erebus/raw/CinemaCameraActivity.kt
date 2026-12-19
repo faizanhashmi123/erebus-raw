@@ -238,6 +238,8 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val backgroundExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
+    // Dedicated thread for copying finished clips into Movies/Erebus (hundreds of MB) so it never blocks telemetry/thumbnails
+    private val publishExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val burstMergeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "ErebusSuperResMerge").apply { priority = Thread.NORM_PRIORITY }
     }
@@ -357,6 +359,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var lastShownEiText: String = ""
     private var lastShownShutterText: String = ""
     private var lastShownFocusText: String = ""
+    private var camOpenRequestedMs: Long = 0L
     @Volatile
     private var lastFacePushMs: Long = 0L
     @Volatile
@@ -811,6 +814,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         nativeCameraManager = null
         soundFx.release()
         backgroundExecutor.shutdownNow()
+        publishExecutor.shutdown()
         burstMergeExecutor.shutdown()
         super.onDestroy()
     }
@@ -1919,6 +1923,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun setupTextureAndOpenCamera() {
+        camOpenRequestedMs = android.os.SystemClock.elapsedRealtime()
         ensureGlSurfaceView()
         if (uiState.useFakeCamera) {
             openFakeCamera()
@@ -1953,6 +1958,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             },
             onFirstFrameReady = { target, _ ->
                 postToMainIfAlive {
+                    ErebusLogger.i(TAG, "Camera first frame ${android.os.SystemClock.elapsedRealtime() - camOpenRequestedMs} ms after open/switch request (camera ${target.cameraId})")
                     uiState = uiState.copy(
                         cameraId = target.cameraId,
                         useFakeCamera = false,
@@ -2441,6 +2447,7 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun switchToCameraSensor(targetCamId: String, badgeText: String? = null) {
         if (uiState.useFakeCamera) return
+        camOpenRequestedMs = android.os.SystemClock.elapsedRealtime()
         val camCap = capabilityReport?.cameras?.firstOrNull { it.cameraId == targetCamId }
         if (camCap == null) {
             showBanner("Selected lens unavailable")
@@ -6858,22 +6865,31 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         if (wasLog) {
             glRenderer?.detachEncoderSink(glSurfaceView)
-            val encCount = logVideoRecorder?.encodedFrameCount() ?: uiState.recordedFrames
-            runCatching { logVideoRecorder?.stop() }
+            val recRef = logVideoRecorder
+            val encCountBefore = recRef?.encodedFrameCount() ?: uiState.recordedFrames
+            runCatching { recRef?.stop() }
                 .onFailure { ErebusLogger.e(TAG, "Error stopping LOG VIDEO: ${it.message}", it) }
+            val encCount = maxOf(encCountBefore, recRef?.encodedFrameCount() ?: 0L)
             logVideoRecorder = null
 
             val targetName = logVideoTargetFilename
             val pendingLocal = logVideoPendingFile
             val pendingSaf = logVideoSafDoc
-            if (!targetName.isNullOrBlank()) {
+            if (encCount <= 0L) {
+                // An MP4 with no video frames must never reach the Gallery (shows as a black / wrong clip)
+                ErebusLogger.e(TAG, "Clip has 0 encoded frames; discarding instead of publishing to Gallery")
+                runCatching { pendingLocal?.delete() }
+                runCatching { pendingSaf?.delete() }
+                runCatching { File(getExternalFilesDir("clips") ?: filesDir, logVideoJsonFilename ?: "_none_").delete() }
+                showBanner("Nothing was recorded (no video frames). Try again.")
+            } else if (!targetName.isNullOrBlank()) {
                 if (pendingLocal != null && pendingLocal.exists()) {
                     val dst = File(pendingLocal.parentFile, targetName)
                     val renamed = runCatching { pendingLocal.renameTo(dst) }.getOrDefault(false)
                     val publishSrc = if (renamed && dst.exists()) dst else pendingLocal
                     // Copy off the main thread into Movies/Erebus so Gallery & Google Photos show it immediately;
                     // never delete the local copy until MediaStore publish succeeds.
-                    runInBackground {
+                    publishExecutor.execute {
                         val publishedUri = PhotoMediaStoreHelper.publishVideoFileToMoviesErebus(
                             applicationContext,
                             publishSrc,
@@ -6996,6 +7012,11 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState.activeRecordingMode == CaptureMode.APPLE
         ) {
             val encFrames = logVideoRecorder?.encodedFrameCount() ?: uiState.recordedFrames
+            if (encFrames <= 0L && uiState.isRecording && (System.currentTimeMillis() - recordStartWallMs) > 3000L) {
+                ErebusLogger.e(TAG, "No video frames reached the encoder after 3 s (mode=${uiState.activeRecordingMode}); stopping")
+                stopRecordingSession(reason = "No frames reached the encoder")
+                return
+            }
             val droppedLog = logVideoRecorder?.droppedFrameCount() ?: 0
             val elapsedSec = ((System.currentTimeMillis() - recordStartWallMs) / 1000.0).coerceAtLeast(0.25)
             val measuredFps = (encFrames / elapsedSec).toFloat()
@@ -7066,6 +7087,8 @@ class CinemaCameraActivity : AppCompatActivity(),
         val cropSnapshot = uiState.cropPreset
         val burnCropSnapshot = uiState.burnCropIntoExport
         val effRotSnapshot = currentEffectiveRotationDeg()
+        val appleResSnapshot = uiState.appleVideoResolution
+        val appleHdrSnapshot = uiState.appleHdrEnabled
 
         val bpsOverride: Double? = when (modeSnapshot) {
             CaptureMode.NORMAL, CaptureMode.LOG_VIDEO -> {
@@ -7106,6 +7129,33 @@ class CinemaCameraActivity : AppCompatActivity(),
                     h = encH,
                     fps = fpsSnapshot,
                     requestedBitrateMbps = bitrateMbpsSnapshot,
+                    includeAudio = audioSnapshot
+                )
+            }
+            CaptureMode.APPLE -> {
+                val (srcW, srcH, encRotForNamer) = if (burnCropSnapshot && cropSnapshot != CropPreset.FULL) {
+                    val (cw, ch) = CropGeometry.computeDisplayedCropDimensions(widthSnapshot, heightSnapshot, effRotSnapshot, cropSnapshot)
+                    Triple(cw, ch, 0)
+                } else {
+                    Triple(widthSnapshot, heightSnapshot, effRotSnapshot)
+                }
+                val maxW = if (appleHdrSnapshot) (encCapSnapshot?.hevcMaxWidth ?: 3840) else (encCapSnapshot?.h264MaxWidth ?: 3840)
+                val maxH = if (appleHdrSnapshot) (encCapSnapshot?.hevcMaxHeight ?: 2160) else (encCapSnapshot?.h264MaxHeight ?: 2160)
+                val (encW, encH) = LogVideoNamer.chooseEncodeDimensions(
+                    sensorWidth = srcW,
+                    sensorHeight = srcH,
+                    effectiveRotationDeg = encRotForNamer,
+                    encoderMaxWidth = maxW.coerceAtLeast(1920),
+                    encoderMaxHeight = maxH.coerceAtLeast(1080),
+                    targetLongEdge = appleResSnapshot.targetLongEdge
+                )
+                val is4k = appleResSnapshot == NormalVideoResolution.UHD_4K
+                val appleMbps = if (appleHdrSnapshot) { if (is4k) 55 else 22 } else { if (is4k) 40 else 16 }
+                LogVideoRecorder.estimateEncodedBytesPerSecond(
+                    w = encW,
+                    h = encH,
+                    fps = fpsSnapshot,
+                    requestedBitrateMbps = appleMbps,
                     includeAudio = audioSnapshot
                 )
             }
@@ -7499,7 +7549,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             var loadedThumb: Bitmap? = null
             // 1. Check latest LOG MP4 in clips directory
             val clipsDir = getExternalFilesDir("clips") ?: File(filesDir, "clips")
-            val latestMp4 = clipsDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") && !f.name.endsWith("_LOG_PENDING.mp4") }
+            val latestMp4 = clipsDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") && !f.name.contains("_PENDING") }
                 ?.maxByOrNull { it.lastModified() }
             val latestVideoMs = runCatching {
                 var bestUri: Uri? = null

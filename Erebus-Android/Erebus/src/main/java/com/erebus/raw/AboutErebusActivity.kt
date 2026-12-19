@@ -213,7 +213,7 @@ class AboutErebusActivity : AppCompatActivity() {
                 iconRes = R.drawable.ic_erebus_exposure,
                 title = "Edge Swipes & Manual Controls",
                 badge = "CONTROL",
-                whatItDoes = "Drag the left viewfinder edge up/down for Auto Brightness (EV), drag the right edge or pinch for smooth 1.0x–5.0x Zoom with tactile ticks, or use EI/Shutter/WB/Focus tiles.",
+                whatItDoes = "Drag the left viewfinder edge up/down for Auto Brightness (EV), drag the right edge or pinch for smooth 1.0x–5.0x Zoom, or use EI/Shutter/WB/Focus tiles.",
                 bestWayToUse = "Swipe the left/right edges one-handed while idle or recording; swipe horizontally in the center to switch modes or long-press any tile to reset.",
                 animStyle = 3
             ),
