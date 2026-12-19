@@ -120,8 +120,11 @@ class AboutErebusActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val eclipseView = AboutEclipseGraphicView(this, recRed, amber).apply {
-            val sz = (58f * d).toInt()
+        val logoBadgeView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_erebus_logo_badge)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Erebus RAW logo"
+            val sz = (64f * d).toInt()
             layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = (14f * d).toInt() }
         }
         val heroLabels = LinearLayout(this).apply {
@@ -143,7 +146,7 @@ class AboutErebusActivity : AppCompatActivity() {
         }
         heroLabels.addView(wordmark)
         heroLabels.addView(subtitle)
-        heroTop.addView(eclipseView)
+        heroTop.addView(logoBadgeView)
         heroTop.addView(heroLabels, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         heroCard.addView(heroTop)
 

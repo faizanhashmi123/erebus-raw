@@ -4,12 +4,39 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,54m-28,0a28,28 0,1 1,56 0a28,28 0,1 1,-56 0"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="5.5" />
+    <!-- Minimal cinema camera silhouette for Android 13+ themed monochrome icons -->
+    <!-- Main body -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,54m-11,0a11,11 0,1 1,22 0a11,11 0,1 1,-22 0" />
+        android:pathData="M48,43 L62,43 L64,41 L71,41 Q75,41 75,45 L75,62 Q75,66 71,66 L48,66 Z" />
+    <!-- Cinema lens barrel -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M27,44 L36,44.5 L36,62.5 L27,63 Q25,63 25,61 L25,46 Q25,44 27,44 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37.5,45 L46.5,45.5 L46.5,61.5 L37.5,62 Z" />
+    <!-- Top EVF & saddle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M52,31 L65,31 Q67,31 67,33 L67,38 Q67,40 65,40 L52,40 Q50,40 50,38 L50,33 Q50,31 52,31 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M55,39.5 L62,39.5 L62,43.5 L55,43.5 Z" />
+    <!-- EVF eyepiece -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M68,32 L73,32 L73,38.5 L68,38.5 Z" />
+    <!-- Rear cheese handle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M74,33 L79,33 Q82,33 82,36 L82,63 Q82,66 79,66 L77,66 L77,37 L74,37 Z" />
+    <!-- Dovetail baseplate rail -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,70 L78,70 L80,72.5 L78,74 L30,74 L28,72.5 Z" />
+    <!-- Riser -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M52,65.5 L66,65.5 L68,70.5 L50,70.5 Z" />
 </vector>
