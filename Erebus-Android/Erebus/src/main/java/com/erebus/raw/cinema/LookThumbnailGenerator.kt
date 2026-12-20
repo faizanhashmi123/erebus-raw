@@ -361,7 +361,7 @@ object LookThumbnailGenerator {
         }
     }
 
-    private fun loadScaledReferenceBitmap(assets: AssetManager, photoId: ReferencePhotoId): Bitmap {
+    internal fun loadScaledReferenceBitmap(assets: AssetManager, photoId: ReferencePhotoId): Bitmap {
         val raw = runCatching {
             assets.open(photoId.assetPath).use { BitmapFactory.decodeStream(it) }
         }.getOrNull()

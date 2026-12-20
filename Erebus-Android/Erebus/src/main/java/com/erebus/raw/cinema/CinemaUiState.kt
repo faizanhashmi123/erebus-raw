@@ -247,7 +247,11 @@ enum class AppleLookPreset(
 ) {
     NATURAL("natural", "Natural", 1.00f, 1.00f, 0.00f),
     RICH("rich", "Rich", 1.08f, 1.06f, 0.00f),
-    WARM("warm", "Warm", 1.02f, 1.02f, 0.04f);
+    WARM("warm", "Warm", 1.02f, 1.02f, 0.04f),
+    COOL("cool", "Cool", 1.03f, 1.00f, -0.04f),
+    VIVID("vivid", "Vivid", 1.12f, 1.18f, 0.00f),
+    MONO("mono", "Mono", 1.08f, 0.00f, 0.00f),
+    FILM("film", "Film", 1.10f, 0.92f, 0.03f);
 
     companion object {
         fun fromId(id: String?): AppleLookPreset =

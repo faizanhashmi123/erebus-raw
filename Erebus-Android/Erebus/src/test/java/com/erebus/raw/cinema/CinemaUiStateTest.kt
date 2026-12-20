@@ -377,7 +377,7 @@ class CinemaUiStateTest {
         )
         assertTrue(DynamicCapabilityResolver.availableCurvesFor(CaptureMode.APPLE).isEmpty())
         assertEquals(
-            listOf("Natural", "Rich", "Warm"),
+            listOf("Natural", "Rich", "Warm", "Cool", "Vivid", "Mono", "Film"),
             AppleLookPreset.entries.map { it.label }
         )
         assertEquals("Natural", appleState.homeTileDisplayValue(ParameterTile.LUT))

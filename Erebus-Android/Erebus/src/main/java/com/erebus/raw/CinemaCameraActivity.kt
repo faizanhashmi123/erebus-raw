@@ -456,6 +456,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     private lateinit var lookRefPhotoBtn: TextView
     private lateinit var lookLoadCubeBtn: View
     private lateinit var lookMonitorRec709Btn: TextView
+    private lateinit var lookStripActionsRow: View
     private lateinit var lookCardsRow: LinearLayout
     private lateinit var lookStripFlatCaption: TextView
     private lateinit var monitorSheetContent: View
@@ -1232,6 +1233,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         lookRefPhotoBtn = findViewById(R.id.lookRefPhotoBtn)
         lookLoadCubeBtn = findViewById(R.id.lookLoadCubeBtn)
         lookMonitorRec709Btn = findViewById(R.id.lookMonitorRec709Btn)
+        lookStripActionsRow = findViewById(R.id.lookStripActionsRow)
         lookCardsRow = findViewById(R.id.lookCardsRow)
         lookStripFlatCaption = findViewById(R.id.lookStripFlatCaption)
         TextFitHelper.enforceNoMidWordCut(lookStripFlatCaption)
@@ -3261,6 +3263,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         forceRebuildStrip: Boolean = false,
         includePhotoFilters: Boolean = (uiState.captureMode == CaptureMode.RAW_PHOTO || uiState.captureMode == CaptureMode.NORMAL)
     ) {
+        if (uiState.captureMode == CaptureMode.APPLE) return
         val photo = activeRefPhoto
         val curve = if (uiState.captureMode == CaptureMode.NORMAL) PreviewCurve.REC709 else uiState.previewCurve
         val luts = importedLutCards
@@ -3424,11 +3427,14 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
 
         if (mode == CaptureMode.APPLE) {
-            val thumbMap = LinkedHashMap<String, Pair<ImageView, View>>()
             val accentByPreset = mapOf(
                 AppleLookPreset.NATURAL to 0xFFE5E7EB.toInt(),
                 AppleLookPreset.RICH to 0xFFF59E0B.toInt(),
-                AppleLookPreset.WARM to 0xFFFB923C.toInt()
+                AppleLookPreset.WARM to 0xFFFB923C.toInt(),
+                AppleLookPreset.COOL to 0xFF60A5FA.toInt(),
+                AppleLookPreset.VIVID to 0xFFF43F5E.toInt(),
+                AppleLookPreset.MONO to 0xFF9CA3AF.toInt(),
+                AppleLookPreset.FILM to 0xFFD97706.toInt()
             )
             for (preset in AppleLookPreset.entries) {
                 addLookCard("apple:${preset.id}", preset.label, accentByPreset[preset]) {
@@ -3438,6 +3444,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 }
             }
             lookCardThumbViews = thumbMap
+            renderAppleLookThumbsAsync(thumbMap)
             return
         }
 
@@ -3573,8 +3580,36 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    private fun renderAppleLookThumbsAsync(views: Map<String, Pair<ImageView, View>>) {
+        val photo = activeRefPhoto
+        runInBackground {
+            val ref = runCatching { LookThumbnailGenerator.loadScaledReferenceBitmap(assets, photo) }.getOrNull()
+                ?: return@runInBackground
+            val out = AppleLookPreset.entries.associate { "apple:${it.id}" to appleLookBitmap(ref, it) }
+            postToMainIfAlive { for ((k, bmp) in out) views[k]?.first?.setImageBitmap(bmp) }
+        }
+    }
+
+    private fun appleLookBitmap(src: Bitmap, p: AppleLookPreset): Bitmap {
+        val c = p.contrast
+        val t = 128f * (1f - c)
+        val contrast = android.graphics.ColorMatrix(floatArrayOf(
+            c, 0f, 0f, 0f, t,  0f, c, 0f, 0f, t,  0f, 0f, c, 0f, t,  0f, 0f, 0f, 1f, 0f))
+        val sat = android.graphics.ColorMatrix().apply { setSaturation(p.satBoost) }
+        val warm = android.graphics.ColorMatrix(floatArrayOf(
+            1f + p.warmth, 0f, 0f, 0f, 0f,  0f, 1f, 0f, 0f, 0f,  0f, 0f, 1f - p.warmth, 0f, 0f,  0f, 0f, 0f, 1f, 0f))
+        val cm = android.graphics.ColorMatrix().apply { postConcat(sat); postConcat(contrast); postConcat(warm) }
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(out).drawBitmap(src, 0f, 0f,
+            android.graphics.Paint().apply { colorFilter = android.graphics.ColorMatrixColorFilter(cm) })
+        return out
+    }
+
     private fun renderLookStrip() {
         ensureLookOrFilterStripBuilt()
+        val isApple = uiState.captureMode == CaptureMode.APPLE
+        lookStripActionsRow.visibility = if (isApple) View.GONE else View.VISIBLE
+        lookStripFlatCaption.visibility = if (isApple) View.GONE else View.VISIBLE
         TextFitHelper.fitWhenLaidOut(
             lookRefPhotoBtn,
             "Photo: ${activeRefPhoto.label}",
@@ -3613,6 +3648,23 @@ class CinemaCameraActivity : AppCompatActivity(),
                         this,
                         if (selected) R.color.erebus_amber else R.color.erebus_text_secondary
                     )
+                )
+            }
+            return
+        }
+
+        if (isApple) {
+            lookStripCaptionText.text = "Filter"
+            val p = uiState.appleLookPreset
+            TextFitHelper.fitWhenLaidOut(lookSelectedNameText, p.label, 17f, 11f, maxLines = 1)
+            val selKey = "apple:${p.id}"
+            for ((key, pair) in lookCardThumbViews) {
+                val frame = pair.second
+                val selected = key == selKey
+                frame.setBackgroundResource(if (selected) R.drawable.bg_erebus_card_amber else R.drawable.bg_erebus_card)
+                frame.foreground = if (selected) ContextCompat.getDrawable(this, R.drawable.bg_look_card_selected_border) else null
+                ((frame.parent as? LinearLayout)?.getChildAt(1) as? TextView)?.setTextColor(
+                    ContextCompat.getColor(this, if (selected) R.color.erebus_amber else R.color.erebus_text_secondary)
                 )
             }
             return
@@ -4648,6 +4700,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             effCustomRecToTgt = null
         }
 
+        val allowProScopes = uiState.captureMode != CaptureMode.APPLE
         glRenderer?.updateMonitoringConfig(
             GlMonitoringConfig(
                 previewCurve = effCurve,
@@ -4655,11 +4708,11 @@ class CinemaCameraActivity : AppCompatActivity(),
                 lutEnabled = effLutEnabled,
                 manualWb = !uiState.autoWb,
                 manualWbGains = gains,
-                falseColourEnabled = uiState.falseColourEnabled,
-                zebraThresholdPct = uiState.zebraThresholdPct,
-                focusPeakingLevel = uiState.focusPeakingLevel,
-                histogramEnabled = uiState.histogramEnabled && !uiState.cleanFeedEnabled,
-                waveformEnabled = uiState.waveformEnabled && !uiState.cleanFeedEnabled,
+                falseColourEnabled = allowProScopes && uiState.falseColourEnabled,
+                zebraThresholdPct = if (allowProScopes) uiState.zebraThresholdPct else 0,
+                focusPeakingLevel = if (allowProScopes) uiState.focusPeakingLevel else 0,
+                histogramEnabled = allowProScopes && uiState.histogramEnabled && !uiState.cleanFeedEnabled,
+                waveformEnabled = allowProScopes && uiState.waveformEnabled && !uiState.cleanFeedEnabled,
                 magnifyEnabled = uiState.focusMagnifyEnabled,
                 focusPivotX = focusNormX,
                 focusPivotY = focusNormY,
@@ -4692,8 +4745,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             cropPanX = uiState.cropPanXNorm,
             cropPanY = uiState.cropPanYNorm,
             safeArea = uiState.safeAreaEnabled,
-            histogram = uiState.histogramEnabled,
-            waveform = uiState.waveformEnabled,
+            histogram = allowProScopes && uiState.histogramEnabled,
+            waveform = allowProScopes && uiState.waveformEnabled,
             cleanFeed = uiState.cleanFeedEnabled,
             level = uiState.levelEnabled,
             rollDeg = uiState.levelRollDeg,
@@ -7856,6 +7909,11 @@ class CinemaCameraActivity : AppCompatActivity(),
         TextFitHelper.fitWhenLaidOut(tileMonitorValue, uiState.homeTileDisplayValue(ParameterTile.MONITOR), 13f, 11f, maxLines = 2)
 
         tileViews[ParameterTile.LUT]?.visibility = View.VISIBLE
+        val isAppleMode = uiState.captureMode == CaptureMode.APPLE
+        tileViews[ParameterTile.MONITOR]?.visibility = if (isAppleMode) View.GONE else View.VISIBLE
+        if (isAppleMode && uiState.homeSheetKind == HomeSheetKind.MONITOR) {
+            uiState = uiState.copy(homeSheetKind = HomeSheetKind.NONE)
+        }
 
         val styleValueTile = { tile: ParameterTile, tv: TextView, icon: ImageView ->
             val stateTv = tileStateViews[tile]
