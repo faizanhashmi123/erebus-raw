@@ -21,6 +21,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.erebus.raw.logging.ErebusLogger
+import com.erebus.raw.logging.StartupTrace
 import java.io.File
 
 /**
@@ -39,6 +40,7 @@ class SplashActivity : AppCompatActivity() {
 
         val logsDir = getExternalFilesDir("logs") ?: File(filesDir, "logs")
         ErebusLogger.init(logsDir)
+        StartupTrace.mark("splash.onCreate")
         ErebusLogger.i("SplashActivity", "Cold launch Erebus RAW v${BuildConfig.VERSION_NAME}")
 
         // Launch camera immediately once permission is already granted so UI shell appears <300ms

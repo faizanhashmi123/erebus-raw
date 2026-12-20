@@ -378,6 +378,7 @@ class HardwareRawCameraController(
         val openCallback = object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 tOpenDoneMs = SystemClock.elapsedRealtime()
+                com.erebus.raw.logging.StartupTrace.mark("camera.onOpened")
                 activeDevice = camera
                 activeDeviceId = devId
                 val action = stateMachine.onDeviceOpened()
@@ -499,6 +500,7 @@ class HardwareRawCameraController(
                     return
                 }
                 tConfigureDoneMs = SystemClock.elapsedRealtime()
+                com.erebus.raw.logging.StartupTrace.mark("session.onConfigured")
                 activeSession = session
                 awaitFirstFrame = true
                 applyRepeatingRequestOnHandler()

@@ -34,7 +34,10 @@ class PhotoFilterCatalogTest {
         for (spec in PhotoFilterCatalog.FILTERS) {
             val f = File(assetsRoot, spec.assetPath)
             assertTrue("Missing asset file: ${f.absolutePath}", f.isFile)
-            val lut = f.inputStream().use { CubeLutParser.parse(it, spec.displayName) }
+            val lut = f.inputStream().use {
+                if (spec.assetPath.endsWith(".lut")) CubeLutParser.parseBinary(it, spec.displayName)
+                else CubeLutParser.parse(it, spec.displayName)
+            }
             assertEquals("Expected 33^3 lattice for ${spec.id}", 33, lut.size)
             assertEquals(33 * 33 * 33 * 3, lut.data.size)
         }
@@ -44,7 +47,9 @@ class PhotoFilterCatalogTest {
     fun dwgWorkingSpaceAndFLog2FilmMathPreserveNeutralGreyAndColor() {
         val assetsRoot = findFilmAssetsDir().parentFile!!.parentFile!!
         val dwg = PhotoFilterCatalog.findById("dwg_master")
-        val dwgLut = File(assetsRoot, dwg.assetPath).inputStream().use { CubeLutParser.parse(it) }
+        val dwgLut = File(assetsRoot, dwg.assetPath).inputStream().use {
+            if (dwg.assetPath.endsWith(".lut")) CubeLutParser.parseBinary(it) else CubeLutParser.parse(it)
+        }
         val toDwg = PhotoFilterCatalog.rec709ToTargetMatrix(dwg)
         val to709 = PhotoFilterCatalog.targetToRec709Matrix(dwg)
 
@@ -71,7 +76,9 @@ class PhotoFilterCatalogTest {
 
         // Verify F-Gamut C red stays vivid in Velvia C
         val velviaC = PhotoFilterCatalog.findById("flog2c_velvia")
-        val velLut = File(assetsRoot, velviaC.assetPath).inputStream().use { CubeLutParser.parse(it) }
+        val velLut = File(assetsRoot, velviaC.assetPath).inputStream().use {
+            if (velviaC.assetPath.endsWith(".lut")) CubeLutParser.parseBinary(it) else CubeLutParser.parse(it)
+        }
         val redTarget = LogProfileMath.mulMat3(PhotoFilterCatalog.rec709ToTargetMatrix(velviaC), floatArrayOf(0.50f, 0.05f, 0.05f))
         val outVel = FloatArray(3)
         velLut.sampleTrilinear(

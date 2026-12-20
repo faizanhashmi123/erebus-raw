@@ -94,6 +94,46 @@ object CubeLutParser {
         return parseLines(text.lineSequence(), fallbackTitle)
     }
 
+    /**
+     * Parses a compact ELUT binary 3D LUT produced by tools/convert_luts.py:
+     * 4-byte magic "ELUT", int32 size, 6x float32 domainMin/domainMax, size^3*3 uint16 LE.
+     */
+    fun parseBinary(inputStream: InputStream, fallbackTitle: String = "Custom LUT"): CubeLut3D {
+        val bytes = inputStream.readBytes()
+        if (bytes.size < 32) throw CubeLutParseException("ELUT file too short (${bytes.size} bytes)")
+        val bb = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val m0 = bb.get().toInt()
+        val m1 = bb.get().toInt()
+        val m2 = bb.get().toInt()
+        val m3 = bb.get().toInt()
+        if (m0 != 'E'.code || m1 != 'L'.code || m2 != 'U'.code || m3 != 'T'.code) {
+            throw CubeLutParseException("Invalid ELUT magic header")
+        }
+        val size = bb.int
+        if (size < 2 || size > MAX_LUT_SIZE) {
+            throw CubeLutParseException("ELUT size=$size out of valid range 2..$MAX_LUT_SIZE")
+        }
+        val domainMin = floatArrayOf(bb.float, bb.float, bb.float)
+        val domainMax = floatArrayOf(bb.float, bb.float, bb.float)
+        val count = size * size * size * 3
+        val expectedBytes = 32 + count * 2
+        if (bytes.size < expectedBytes) {
+            throw CubeLutParseException("Truncated ELUT payload: expected $expectedBytes bytes, got ${bytes.size}")
+        }
+        val floats = FloatArray(count)
+        val inv = 1f / 65535f
+        for (i in 0 until count) {
+            floats[i] = (bb.short.toInt() and 0xFFFF) * inv
+        }
+        return CubeLut3D(
+            title = fallbackTitle,
+            size = size,
+            domainMin = domainMin,
+            domainMax = domainMax,
+            data = floats
+        )
+    }
+
     fun parseLines(lines: Sequence<String>, fallbackTitle: String = "Custom LUT"): CubeLut3D {
         var title = fallbackTitle
         var lutSize = -1

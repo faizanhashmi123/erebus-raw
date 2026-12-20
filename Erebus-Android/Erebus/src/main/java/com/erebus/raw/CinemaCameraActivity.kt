@@ -726,6 +726,7 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.erebus.raw.logging.StartupTrace.mark("activity.onCreate.start")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_cinema_camera)
         applyImmersiveSystemBars()
@@ -745,8 +746,6 @@ class CinemaCameraActivity : AppCompatActivity(),
         setupBackNavigation()
         setupOrientationListener()
         ensureLookOrFilterStripBuilt()
-        initLookCatalogAndWarmThumbnailsAsync()
-        PhotoFilterCatalog.preloadAllAsync(assets)
         if (uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.photoFilterEnabled) {
             ensureActivePhotoFilterLutLoaded()
         }
@@ -755,6 +754,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         )
         renderState()
         refreshCrashNoticeBanner()
+        // Initialize GL surface/context/shaders in parallel with the capability probe.
+        ensureGlSurfaceView()
+        com.erebus.raw.logging.StartupTrace.mark("activity.onCreate.end")
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -766,6 +768,7 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     override fun onResume() {
         super.onResume()
+        com.erebus.raw.logging.StartupTrace.mark("activity.onResume")
         if (::blurredHoldImageView.isInitialized) {
             blurredHoldImageView.animate().cancel()
             blurredHoldImageView.visibility = View.GONE
@@ -1792,6 +1795,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    private var lookCatalogWarmStarted = false
+    private val bundledLutCache = java.util.concurrent.ConcurrentHashMap<String, CubeLut3D>()
+
     private fun startCapabilityProbeAndCamera() {
         val hasCamera = uiState.useFakeCamera ||
             ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -1808,79 +1814,101 @@ class CinemaCameraActivity : AppCompatActivity(),
         uiState = uiState.copy(cameraStarting = true, cameraFailedMessage = null)
         renderState()
 
-        runInBackground {
-            val report = CameraCapabilityProbe.probe(this, safTreeUri)
+        val cached = com.erebus.raw.capability.CapabilityCache.report
+        if (cached != null) {
+            com.erebus.raw.logging.StartupTrace.mark("probe.cacheHit")
+            capabilityReport = cached
+            applyProbeReport(cached, probeGen)
+            // Quietly refresh storage/SAF state after first frame settles.
+            com.erebus.raw.capability.CapabilityCache.refreshAsync(this, safTreeUri) { fresh ->
+                capabilityReport = fresh
+                postToMainIfAlive {
+                    if (!isActivityStoppedOrDead()) {
+                        ensureHardwareCameraController().updateCachedCapabilities(fresh.cameras, RING_BUFFER_BYTES)
+                        refreshTelemetrySnapshot(runDiskBenchmark = false)
+                    }
+                }
+            }
+            return
+        }
+
+        Thread({
+            val report = com.erebus.raw.capability.CapabilityCache.getOrProbe(this, safTreeUri)
             capabilityReport = report
             postToMainIfAlive {
-                if (probeGen != cameraProbeGeneration.get()) return@postToMainIfAlive
-                val gate = report.featureGate
-                val buildKey = "${Build.FINGERPRINT}_${BuildConfig.VERSION_CODE}"
-                if (!gate.rawVideoSupported && !uiState.useFakeCamera) {
-                    ErebusLogger.w(TAG, "No hardware RAW sensor detected; enabling FakeCameraSource fallback")
-                    uiState = uiState.copy(
-                        useFakeCamera = true,
-                        cameraId = "fake-0",
-                        rawFormatName = "RAW 10-bit",
-                        width = 1280,
-                        height = 720,
-                        bitsPerPixel = 10,
-                        lensPills = emptyList()
-                    )
-                    showBanner("No RAW sensor found — running simulated test chart")
-                } else if (!uiState.useFakeCamera && gate.selectedCameraId != null) {
-                    val chosenCamId = if (report.cameras.any { it.cameraId == uiState.cameraId && it.supportsRawSensor && !it.hiddenFromLensRow }) {
-                        uiState.cameraId
-                    } else {
-                        gate.selectedCameraId
-                    }
-                    val camCap = report.cameras.firstOrNull { it.cameraId == chosenCamId }
-                    val bestRaw = camCap?.rawFormatsAndSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
-                    val cropOptions = SensorCropDiscovery.discoverOptions(camCap?.rawFormatsAndSizes ?: emptyList())
-                    val activeCropOpt = cropOptions.firstOrNull { it.id == uiState.selectedSensorCropId } ?: cropOptions.firstOrNull()
-                    val lensPills = CameraCapabilityProbe.discoverSelectableLensPills(
-                        cameras = report.cameras,
-                        preferredMainId = chosenCamId,
-                        includeFront = true
-                    )
-                    ensureHardwareCameraController().updateCachedCapabilities(report.cameras, RING_BUFFER_BYTES)
-                    val selW = activeCropOpt?.width ?: bestRaw?.width ?: 1280
-                    val selH = activeCropOpt?.height ?: bestRaw?.height ?: 720
-                    val selFmt = bestRaw?.formatName ?: "RAW"
-                    val selBpp = when (selFmt) {
-                        "RAW12" -> 12
-                        "RAW16" -> 16
-                        else -> 10
-                    }
-
-                    // Persist capability cache keyed by device build & app version (Page 18)
-                    if (lastCachedProbeKey != buildKey) {
-                        lastCachedProbeKey = buildKey
-                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                            .putString(KEY_CAP_CACHE_KEY, buildKey)
-                            .putString(KEY_CAP_CACHE_CAM_ID, chosenCamId)
-                            .putInt(KEY_CAP_CACHE_W, selW)
-                            .putInt(KEY_CAP_CACHE_H, selH)
-                            .putString(KEY_CAP_CACHE_FMT, selFmt)
-                            .putInt(KEY_CAP_CACHE_BPP, selBpp)
-                            .apply()
-                    }
-
-                    uiState = uiState.copy(
-                        cameraId = chosenCamId,
-                        rawFormatName = selFmt,
-                        width = selW,
-                        height = selH,
-                        bitsPerPixel = selBpp,
-                        sensorCropOptions = cropOptions,
-                        selectedSensorCropId = activeCropOpt?.id ?: "1x",
-                        sensorCropFactor = activeCropOpt?.cropFactor ?: 1.0f,
-                        lensPills = lensPills
-                    )
-                }
-                refreshTelemetrySnapshot(runDiskBenchmark = false)
-                setupTextureAndOpenCamera()
+                applyProbeReport(report, probeGen)
             }
+        }, "ErebusProbeWait").apply { isDaemon = true }.start()
+    }
+
+    private fun applyProbeReport(report: DeviceCapabilityReport, probeGen: Int) {
+        if (probeGen != cameraProbeGeneration.get()) return
+        val gate = report.featureGate
+        val buildKey = "${Build.FINGERPRINT}_${BuildConfig.VERSION_CODE}"
+        if (!gate.rawVideoSupported && !uiState.useFakeCamera) {
+            ErebusLogger.w(TAG, "No hardware RAW sensor detected; enabling FakeCameraSource fallback")
+            uiState = uiState.copy(
+                useFakeCamera = true,
+                cameraId = "fake-0",
+                rawFormatName = "RAW 10-bit",
+                width = 1280,
+                height = 720,
+                bitsPerPixel = 10,
+                lensPills = emptyList()
+            )
+            showBanner("No RAW sensor found — running simulated test chart")
+        } else if (!uiState.useFakeCamera && gate.selectedCameraId != null) {
+            val chosenCamId = if (report.cameras.any { it.cameraId == uiState.cameraId && it.supportsRawSensor && !it.hiddenFromLensRow }) {
+                uiState.cameraId
+            } else {
+                gate.selectedCameraId
+            }
+            val camCap = report.cameras.firstOrNull { it.cameraId == chosenCamId }
+            val bestRaw = camCap?.rawFormatsAndSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val cropOptions = SensorCropDiscovery.discoverOptions(camCap?.rawFormatsAndSizes ?: emptyList())
+            val activeCropOpt = cropOptions.firstOrNull { it.id == uiState.selectedSensorCropId } ?: cropOptions.firstOrNull()
+            val lensPills = CameraCapabilityProbe.discoverSelectableLensPills(
+                cameras = report.cameras,
+                preferredMainId = chosenCamId,
+                includeFront = true
+            )
+            ensureHardwareCameraController().updateCachedCapabilities(report.cameras, RING_BUFFER_BYTES)
+            val selW = activeCropOpt?.width ?: bestRaw?.width ?: 1280
+            val selH = activeCropOpt?.height ?: bestRaw?.height ?: 720
+            val selFmt = bestRaw?.formatName ?: "RAW"
+            val selBpp = when (selFmt) {
+                "RAW12" -> 12
+                "RAW16" -> 16
+                else -> 10
+            }
+
+            // Persist capability cache keyed by device build & app version (Page 18)
+            if (lastCachedProbeKey != buildKey) {
+                lastCachedProbeKey = buildKey
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_CAP_CACHE_KEY, buildKey)
+                    .putString(KEY_CAP_CACHE_CAM_ID, chosenCamId)
+                    .putInt(KEY_CAP_CACHE_W, selW)
+                    .putInt(KEY_CAP_CACHE_H, selH)
+                    .putString(KEY_CAP_CACHE_FMT, selFmt)
+                    .putInt(KEY_CAP_CACHE_BPP, selBpp)
+                    .apply()
+            }
+
+            uiState = uiState.copy(
+                cameraId = chosenCamId,
+                rawFormatName = selFmt,
+                width = selW,
+                height = selH,
+                bitsPerPixel = selBpp,
+                sensorCropOptions = cropOptions,
+                selectedSensorCropId = activeCropOpt?.id ?: "1x",
+                sensorCropFactor = activeCropOpt?.cropFactor ?: 1.0f,
+                lensPills = lensPills
+            )
         }
+        refreshTelemetrySnapshot(runDiskBenchmark = false)
+        setupTextureAndOpenCamera()
     }
 
     private fun currentCameraCapability(): CameraDeviceCapability? =
@@ -1960,6 +1988,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             },
             onFirstFrameReady = { target, _ ->
                 postToMainIfAlive {
+                    com.erebus.raw.logging.StartupTrace.mark("camera.firstFrameReady")
                     ErebusLogger.i(TAG, "Camera first frame ${android.os.SystemClock.elapsedRealtime() - camOpenRequestedMs} ms after open/switch request (camera ${target.cameraId})")
                     uiState = uiState.copy(
                         cameraId = target.cameraId,
@@ -2164,6 +2193,7 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun ensureGlSurfaceView() {
         if (glSurfaceView != null) return
+        com.erebus.raw.logging.StartupTrace.mark("gl.ensureGlSurfaceView")
         val renderer = ErebusRawGlRenderer { rgba, w, h ->
             cinemaOverlayView.submitGpuScopeFrame(rgba, w, h)
         }.apply {
@@ -2175,6 +2205,10 @@ class CinemaCameraActivity : AppCompatActivity(),
                     dismissBlurredHoldOverlay()
                     firstStartLoadingGroup.visibility = View.GONE
                     renderState()
+                    if (!lookCatalogWarmStarted && uiState.captureMode != CaptureMode.APPLE) {
+                        lookCatalogWarmStarted = true
+                        initLookCatalogAndWarmThumbnailsAsync()
+                    }
                 }
             }
         }
@@ -2251,9 +2285,9 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun loadBundledAssetLut(assetPath: String) {
         runInBackground {
-            val parsed = runCatching {
+            val parsed = bundledLutCache[assetPath] ?: runCatching {
                 assets.open(assetPath).use { CubeLutParser.parse(it) }
-            }.getOrNull() ?: return@runInBackground
+            }.getOrNull()?.also { bundledLutCache[assetPath] = it } ?: return@runInBackground
             val list = if (importedLutCards.isEmpty()) {
                 LookThumbnailGenerator.listPersistedAndBundledLuts(this)
             } else importedLutCards
@@ -2279,6 +2313,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun openHardwareCamera(forceReopen: Boolean = false) {
+        com.erebus.raw.logging.StartupTrace.mark("camera.openHardwareCamera")
         val report = capabilityReport
         if (report == null) {
             return

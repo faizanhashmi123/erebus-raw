@@ -464,6 +464,16 @@ object CameraCapabilityProbe {
         val cameraManager = runCatching { context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager }.getOrNull()
         val seenIds = linkedSetOf<String>()
 
+        // Run MediaCodec/encoder probe in parallel with camera characteristics queries.
+        val parallelEncoder = java.util.concurrent.atomic.AtomicReference<LogEncoderCapability?>(null)
+        val encoderThread = Thread({
+            parallelEncoder.set(LogVideoEncoderProbe.probe())
+            com.erebus.raw.logging.StartupTrace.mark("probe.encoderLoop.done")
+        }, "ErebusEncoderProbe").apply {
+            isDaemon = true
+            start()
+        }
+
         if (cameraManager != null) {
             val logicalIds = runCatching { cameraManager.cameraIdList.toList() }.getOrElse { emptyList() }
             for (camId in logicalIds) {
@@ -495,13 +505,15 @@ object CameraCapabilityProbe {
                 }
             }
         }
+        com.erebus.raw.logging.StartupTrace.mark("probe.cameraLoop.done")
 
         val audioInputs = probeAudioInputs(context)
         val imuSensors = probeImuSensors(context)
         val storage = probeStorage(context, safUri)
         val glesInfo = probeGlesVersion(context)
         val totalRam = probeTotalRamBytes(context)
-        val logEncoder = LogVideoEncoderProbe.probe()
+        runCatching { encoderThread.join() }
+        val logEncoder = parallelEncoder.get() ?: LogVideoEncoderProbe.probe()
 
         val isoFormatter = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")

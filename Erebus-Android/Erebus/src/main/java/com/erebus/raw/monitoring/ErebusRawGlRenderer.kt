@@ -1149,6 +1149,7 @@ void main() {
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        com.erebus.raw.logging.StartupTrace.mark("gl.onSurfaceCreated")
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         programId = compileProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         rawUniforms = if (programId != 0) ProgramUniforms(programId) else null
@@ -1159,6 +1160,7 @@ void main() {
             ltmBlurSrcLoc = GLES30.glGetUniformLocation(ltmBlurProgramId, "uBlurSrcTex")
             ltmBlurStepLoc = GLES30.glGetUniformLocation(ltmBlurProgramId, "uBlurStep")
         }
+        com.erebus.raw.logging.StartupTrace.mark("gl.shadersLinked")
         initQuadVbo()
         initTexturesAndScopeFbo()
         // EGL context recreation creates unallocated 0x0 textures; force fresh glTexImage2D / LUT upload.

@@ -10,7 +10,9 @@
 package com.erebus.raw
 
 import android.app.Application
+import com.erebus.raw.capability.CapabilityCache
 import com.erebus.raw.logging.ErebusLogger
+import com.erebus.raw.logging.StartupTrace
 import java.io.File
 
 /**
@@ -23,5 +25,7 @@ class ErebusApplication : Application() {
         val logsDir = getExternalFilesDir("logs") ?: File(filesDir, "logs")
         ErebusLogger.init(logsDir)
         ErebusLogger.installGlobalCrashHandler()
+        StartupTrace.mark("app.onCreate")
+        CapabilityCache.prewarm(this)
     }
 }
