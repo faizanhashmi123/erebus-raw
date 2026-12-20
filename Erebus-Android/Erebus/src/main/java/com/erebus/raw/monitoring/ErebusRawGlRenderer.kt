@@ -995,6 +995,10 @@ void main() {
     private var lutTexId = 0
     private var lutUploaded = false
     private var scopeFboId = 0
+    private val scopePboIds = IntArray(2)
+    private var scopePboIndex = 0
+    private var scopePboPrimed = false
+    private var scopeFrameCounter = 0
     private var scopeColorTexId = 0
     private var ltmBlurProgramId = 0
     private var ltmBlurSrcLoc = -1
@@ -1354,24 +1358,52 @@ void main() {
 
         // Pass 1: Scope FBO downsample (clean graded signal without zoom/overlays; crops with active sensor crop)
         val wantLookSample = captureLookSample.getAndSet(false)
-        if (cfg.histogramEnabled || cfg.waveformEnabled || wantLookSample) {
+        val wantScopes = cfg.histogramEnabled || cfg.waveformEnabled
+        val runScopeThisFrame = wantLookSample || (wantScopes && (scopeFrameCounter++ % 3 == 0))
+        if (runScopeThisFrame) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scopeFboId)
             GLES30.glViewport(0, 0, SCOPE_WIDTH, SCOPE_HEIGHT)
             GLES30.glUniform1i(activeUniforms.uScopeModeLoc, 1)
             GLES30.glUniform1i(activeUniforms.uBurnCropLoc, burnActiveCrop)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
-            scopeReadBuffer.rewind()
             GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 4)
-            GLES30.glReadPixels(0, 0, SCOPE_WIDTH, SCOPE_HEIGHT, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, scopeReadBuffer)
-            if (cfg.histogramEnabled || cfg.waveformEnabled) {
-                scopeCallback(scopeReadBuffer, SCOPE_WIDTH, SCOPE_HEIGHT)
-            }
             if (wantLookSample) {
+                // Keep rare one-shot look sample readback synchronous for immediate exact data.
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+                scopeReadBuffer.rewind()
+                GLES30.glReadPixels(0, 0, SCOPE_WIDTH, SCOPE_HEIGHT, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, scopeReadBuffer)
+                if (wantScopes) {
+                    scopeCallback(scopeReadBuffer, SCOPE_WIDTH, SCOPE_HEIGHT)
+                }
                 scopeReadBuffer.rewind()
                 scopeReadBuffer.get(lookSampleCopyBuf, 0, lookSampleCopyBuf.size)
                 scopeReadBuffer.rewind()
                 onLookSampleListener?.invoke(lookSampleCopyBuf, SCOPE_WIDTH, SCOPE_HEIGHT)
+            } else if (scopePboIds[0] != 0 && scopePboIds[1] != 0) {
+                // Non-blocking ping-pong PBO readback (1-sample latency avoids GPU pipeline stalls).
+                val writeIdx = scopePboIndex
+                val readIdx = 1 - writeIdx
+                val byteCount = SCOPE_WIDTH * SCOPE_HEIGHT * 4
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, scopePboIds[writeIdx])
+                GLES30.glReadPixels(0, 0, SCOPE_WIDTH, SCOPE_HEIGHT, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+                if (scopePboPrimed) {
+                    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, scopePboIds[readIdx])
+                    val mapped = GLES30.glMapBufferRange(
+                        GLES30.GL_PIXEL_PACK_BUFFER, 0, byteCount, GLES30.GL_MAP_READ_BIT
+                    ) as? ByteBuffer
+                    if (mapped != null) {
+                        scopeReadBuffer.rewind()
+                        mapped.rewind()
+                        scopeReadBuffer.put(mapped)
+                        scopeReadBuffer.rewind()
+                        GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+                        scopeCallback(scopeReadBuffer, SCOPE_WIDTH, SCOPE_HEIGHT)
+                    }
+                }
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+                scopePboIndex = readIdx
+                scopePboPrimed = true
             }
         }
 
@@ -1746,16 +1778,14 @@ void main() {
             currentLutSize = 0
             return
         }
-        val rgbBytes = lut.toRgb8Bytes()
-        val buf = ByteBuffer.allocateDirect(rgbBytes.size).order(ByteOrder.nativeOrder())
-        buf.put(rgbBytes)
-        buf.position(0)
+        val halves = lut.toRgb16FBuffer()
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
         GLES30.glTexImage3D(
-            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8,
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F,
             lut.size, lut.size, lut.size, 0,
-            GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, buf
+            GLES30.GL_RGB, GLES30.GL_HALF_FLOAT, halves
         )
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
         currentLutSize = lut.size
         currentLutDomainMin = lut.domainMin.copyOf()
         currentLutDomainMax = lut.domainMax.copyOf()
@@ -1904,6 +1934,18 @@ void main() {
             GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
             GLES30.GL_TEXTURE_2D, scopeColorTexId, 0
         )
+
+        // Allocate ping-pong PBOs for non-blocking scope readback.
+        GLES30.glGenBuffers(2, scopePboIds, 0)
+        val scopeByteCount = SCOPE_WIDTH * SCOPE_HEIGHT * 4
+        for (i in 0..1) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, scopePboIds[i])
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, scopeByteCount, null, GLES30.GL_STREAM_READ)
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        scopePboIndex = 0
+        scopePboPrimed = false
+        scopeFrameCounter = 0
 
         val ltmTexIds = IntArray(3)
         GLES30.glGenTextures(3, ltmTexIds, 0)

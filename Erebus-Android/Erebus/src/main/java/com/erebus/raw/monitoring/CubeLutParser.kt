@@ -74,6 +74,33 @@ data class CubeLut3D(
         }
         return out
     }
+
+    /**
+     * Converts float LUT into a direct IEEE 754 binary16 ByteBuffer for GL_RGB16F GL_TEXTURE_3D upload.
+     */
+    fun toRgb16FBuffer(): java.nio.ByteBuffer {
+        val n = data.size
+        val halves = java.nio.ByteBuffer.allocateDirect(n * 2).order(java.nio.ByteOrder.nativeOrder())
+        val sb = halves.asShortBuffer()
+        for (i in 0 until n) sb.put(floatToHalfBits(data[i].coerceIn(0f, 1f)))
+        halves.position(0)
+        return halves
+    }
+
+    companion object {
+        fun floatToHalfBits(f: Float): Short {
+            val b = java.lang.Float.floatToIntBits(f)
+            val sign = (b ushr 16) and 0x8000
+            val exp = ((b ushr 23) and 0xFF) - 127 + 15
+            val mant = b and 0x7FFFFF
+            if (exp <= 0) {
+                if (exp < -10) return sign.toShort()
+                return (sign or (((mant or 0x800000) shr (1 - exp)) + 0x1000 shr 13)).toShort()
+            }
+            if (exp >= 31) return (sign or 0x7C00).toShort()
+            return (sign or ((exp shl 10) + ((mant + 0x1000) shr 13))).toShort()
+        }
+    }
 }
 
 class CubeLutParseException(message: String) : IllegalArgumentException(message)

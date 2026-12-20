@@ -202,18 +202,14 @@ void main() {
 
     fun uploadCubeLut(lut: CubeLut3D?) {
         if (!initialized || lut == null || lut.size < 2) return
-        val byteBuf = ByteBuffer.allocateDirect(lut.data.size)
-        for (v in lut.data) {
-            byteBuf.put((v.coerceIn(0f, 1f) * 255f).roundToInt().toByte())
-        }
-        byteBuf.position(0)
+        val halves = lut.toRgb16FBuffer()
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
         GLES30.glTexImage3D(
-            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8,
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F,
             lut.size, lut.size, lut.size, 0,
-            GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, byteBuf
+            GLES30.GL_RGB, GLES30.GL_HALF_FLOAT, halves
         )
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
     }
