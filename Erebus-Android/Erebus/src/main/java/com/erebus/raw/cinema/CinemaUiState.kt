@@ -241,17 +241,19 @@ enum class NormalVideoResolution(val label: String, val targetLongEdge: Int) {
 enum class AppleLookPreset(
     val id: String,
     val label: String,
-    val contrast: Float,
-    val satBoost: Float,
-    val warmth: Float
+    val lutAsset: String?,
+    val isStripPreset: Boolean = true
 ) {
-    NATURAL("natural", "Natural", 1.00f, 1.00f, 0.00f),
-    RICH("rich", "Rich", 1.08f, 1.06f, 0.00f),
-    WARM("warm", "Warm", 1.02f, 1.02f, 0.04f),
-    COOL("cool", "Cool", 1.03f, 1.00f, -0.04f),
-    VIVID("vivid", "Vivid", 1.12f, 1.18f, 0.00f),
-    MONO("mono", "Mono", 1.08f, 0.00f, 0.00f),
-    FILM("film", "Film", 1.10f, 0.92f, 0.03f);
+    NATURAL("natural", "Standard", null, isStripPreset = true),
+    VIVID("vivid", "Vivid", "luts/apple/vivid.lut", isStripPreset = true),
+    VIVID_WARM("vivid_warm", "Vivid Warm", "luts/apple/vivid_warm.lut", isStripPreset = true),
+    VIVID_COOL("vivid_cool", "Vivid Cool", "luts/apple/vivid_cool.lut", isStripPreset = false),
+    DRAMATIC("dramatic", "Dramatic", "luts/apple/dramatic.lut", isStripPreset = true),
+    DRAMATIC_WARM("dramatic_warm", "Dramatic Warm", "luts/apple/dramatic_warm.lut", isStripPreset = false),
+    DRAMATIC_COOL("dramatic_cool", "Dramatic Cool", "luts/apple/dramatic_cool.lut", isStripPreset = false),
+    MONO("mono", "Mono", "luts/apple/mono.lut", isStripPreset = true),
+    SILVERTONE("silvertone", "Silvertone", "luts/apple/silvertone.lut", isStripPreset = false),
+    NOIR("noir", "Noir", "luts/apple/noir.lut", isStripPreset = true);
 
     companion object {
         fun fromId(id: String?): AppleLookPreset =

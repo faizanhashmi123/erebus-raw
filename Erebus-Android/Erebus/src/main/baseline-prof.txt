@@ -1,0 +1,35 @@
+# Hand-written Baseline Profile for Erebus RAW
+# Covers: cold startup, capability probe, opening camera, GL preview, switching to APPLE (Quick Share)
+
+# Application & startup routing
+Lcom/erebus/raw/ErebusApplication;
+HSPLcom/erebus/raw/ErebusApplication;->onCreate()V
+Lcom/erebus/raw/SplashActivity;
+HSPLcom/erebus/raw/SplashActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/erebus/raw/SplashActivity;->routeNext()V
+Lcom/erebus/raw/logging/StartupTrace;
+HSPLcom/erebus/raw/logging/StartupTrace;->mark(Ljava/lang/String;)V
+
+# Capability probe & cache
+Lcom/erebus/raw/capability/CapabilityCache;
+Lcom/erebus/raw/capability/CameraCapabilityProbe;
+Lcom/erebus/raw/capability/LogVideoEncoderProbe;
+
+# Main camera activity & UI state (startup + camera open + switch to APPLE)
+Lcom/erebus/raw/CinemaCameraActivity;
+Lcom/erebus/raw/cinema/CinemaUiState;
+Lcom/erebus/raw/cinema/CaptureMode;
+Lcom/erebus/raw/cinema/AppleLookPreset;
+Lcom/erebus/raw/cinema/PreviewCurve;
+Lcom/erebus/raw/cinema/DynamicCapabilityResolver;
+Lcom/erebus/raw/cinema/ErebusSoundEffects;
+Lcom/erebus/raw/cinema/PhotoFilterCatalog;
+Lcom/erebus/raw/cinema/LookThumbnailGenerator;
+
+# Camera2 open, session configure, and GL preview rendering
+Lcom/erebus/raw/camera/HardwareRawCameraController;
+Lcom/erebus/raw/camera/NativeCamera;
+Lcom/erebus/raw/camera/NativeCameraManager;
+Lcom/erebus/raw/monitoring/ErebusRawGlRenderer;
+Lcom/erebus/raw/monitoring/CubeLut3D;
+Lcom/erebus/raw/monitoring/CubeLutParser;

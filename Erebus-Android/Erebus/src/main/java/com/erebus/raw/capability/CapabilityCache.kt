@@ -46,7 +46,6 @@ object CapabilityCache {
             }
         }, "ErebusProbe").apply {
             isDaemon = true
-            priority = Thread.MAX_PRIORITY - 1
         }.start()
     }
 

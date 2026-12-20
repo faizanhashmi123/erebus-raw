@@ -86,6 +86,7 @@ data class EncoderSurfaceSink(
     val startMonoNs: Long,
     val targetFps: Double,
     val bitDepth: Int = 8,
+    val codecName: String? = null,
     val onSurfaceSetupFailed: ((String) -> Unit)? = null,
     val onFrameEncoded: (Long) -> Unit
 )
@@ -122,9 +123,6 @@ data class GlMonitoringConfig(
     val appleModeEnabled: Boolean = false,
     val appleHdrHlg: Boolean = false,
     val appleExpCompGain: Float = 1.0f,
-    val appleContrast: Float = 1.0f,
-    val appleSatBoost: Float = 1.0f,
-    val appleWarmth: Float = 0.0f,
     val appleFaceValid: Boolean = false,
     val appleFaceRect: FloatArray = floatArrayOf(0.5f, 0.5f, 0.1f, 0.1f),
     val appleFaceGain: Float = 1.0f
@@ -209,9 +207,8 @@ uniform int uAppleHdrHlg;
 uniform int uLtmPass;
 uniform int uLtmFloat;
 uniform float uAppleExpComp;
-uniform float uAppleContrast;
-uniform float uAppleSatBoost;
-uniform float uAppleWarmth;
+uniform sampler3D uAppleLutTex;
+uniform int uAppleLutSize;
 uniform int uAppleFaceValid;
 uniform vec4 uAppleFaceRect;
 uniform float uAppleFaceGain;
@@ -544,16 +541,6 @@ vec3 applyMemoryColorSculpting(vec3 displayRgb) {
     float sOut = clamp(S + chromaGate * dS, 0.0, 1.0);
     float vOut = clamp(V + chromaGate * dV, 0.0, 1.0);
     vec3 rgb = appleHsvToRgb(vec3(hOut, sOut, vOut));
-    if (abs(uAppleContrast - 1.0) > 0.0001) {
-        rgb = (rgb - vec3(0.5)) * uAppleContrast + vec3(0.5);
-    }
-    if (abs(uAppleSatBoost - 1.0) > 0.0001) {
-        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-        rgb = mix(vec3(luma), rgb, uAppleSatBoost);
-    }
-    if (abs(uAppleWarmth) > 0.0001) {
-        rgb = vec3(rgb.r * (1.0 + uAppleWarmth), rgb.g, rgb.b * (1.0 - uAppleWarmth));
-    }
     return clamp(rgb, 0.0, 1.0);
 }
 
@@ -580,6 +567,11 @@ vec4 finishMonitoringPass(vec3 linearRec709, float peakGrad, vec2 sensorUv) {
         vec3 ltmRgb = adjustedLinear * gain;
         vec3 staged = (uAppleHdrHlg == 1) ? applyHlgHdr(ltmRgb) : applyAgxSdr(ltmRgb);
         graded = applyMemoryColorSculpting(staged);
+        if (uAppleHdrHlg == 0 && uAppleLutSize >= 2) {
+            float fs = float(uAppleLutSize);
+            vec3 uv = clamp(graded, 0.0, 1.0) * ((fs - 1.0) / fs) + vec3(0.5 / fs);
+            graded = clamp(texture(uAppleLutTex, uv).rgb, 0.0, 1.0);
+        }
     } else {
         if (abs(uColorShadow) > 0.0001) {
             float lum = dot(adjustedLinear, vec3(0.2126, 0.7152, 0.0722));
@@ -938,9 +930,8 @@ void main() {
         val uLtmPassLoc = GLES30.glGetUniformLocation(prog, "uLtmPass")
         val uLtmFloatLoc = GLES30.glGetUniformLocation(prog, "uLtmFloat")
         val uAppleExpCompLoc = GLES30.glGetUniformLocation(prog, "uAppleExpComp")
-        val uAppleContrastLoc = GLES30.glGetUniformLocation(prog, "uAppleContrast")
-        val uAppleSatBoostLoc = GLES30.glGetUniformLocation(prog, "uAppleSatBoost")
-        val uAppleWarmthLoc = GLES30.glGetUniformLocation(prog, "uAppleWarmth")
+        val uAppleLutTexLoc = GLES30.glGetUniformLocation(prog, "uAppleLutTex")
+        val uAppleLutSizeLoc = GLES30.glGetUniformLocation(prog, "uAppleLutSize")
         val uAppleFaceValidLoc = GLES30.glGetUniformLocation(prog, "uAppleFaceValid")
         val uAppleFaceRectLoc = GLES30.glGetUniformLocation(prog, "uAppleFaceRect")
         val uAppleFaceGainLoc = GLES30.glGetUniformLocation(prog, "uAppleFaceGain")
@@ -952,6 +943,8 @@ void main() {
     private val configRef = AtomicReference(GlMonitoringConfig())
     private val pendingLutRef = AtomicReference<CubeLut3D?>(null)
     private val lutDirty = AtomicBoolean(false)
+    private val pendingAppleLutRef = AtomicReference<CubeLut3D?>(null)
+    private val appleLutDirty = AtomicBoolean(false)
     private val pendingEncoderSinkRef = AtomicReference<EncoderSurfaceSink?>(null)
     private val encoderDirty = AtomicBoolean(false)
     private val firstFrameNotified = AtomicBoolean(false)
@@ -994,6 +987,9 @@ void main() {
     private var oesTexId = 0
     private var lutTexId = 0
     private var lutUploaded = false
+    private var appleLutTexId = 0
+    private var appleLutUploaded = false
+    private var currentAppleLutSize = 0
     private var scopeFboId = 0
     private val scopePboIds = IntArray(2)
     private var scopePboIndex = 0
@@ -1116,6 +1112,12 @@ void main() {
         lutDirty.set(true)
     }
 
+    fun setAppleCubeLut(lut: CubeLut3D?) {
+        if (pendingAppleLutRef.get() === lut && appleLutUploaded && ((lut?.size ?: 0) == currentAppleLutSize)) return
+        pendingAppleLutRef.set(lut)
+        appleLutDirty.set(true)
+    }
+
     fun computeEffectiveRotationDeg(
         isFakeCamera: Boolean,
         displayRotationDeg: Int,
@@ -1171,6 +1173,8 @@ void main() {
         rawTextureStride = 0
         rawTextureHeight = 0
         lutUploaded = false
+        appleLutUploaded = false
+        currentAppleLutSize = 0
         haveValidFrame = false
         ltmHasValidBlur = false
         quadTexId = 0
@@ -1184,6 +1188,9 @@ void main() {
         firstFrameNotified.set(false)
         if (pendingLutRef.get() != null) {
             lutDirty.set(true)
+        }
+        if (pendingAppleLutRef.get() != null) {
+            appleLutDirty.set(true)
         }
         if (pendingEncoderSinkRef.get() != null) {
             encoderDirty.set(true)
@@ -1243,6 +1250,9 @@ void main() {
 
         if (lutDirty.getAndSet(false)) {
             uploadLutTexture(pendingLutRef.get())
+        }
+        if (appleLutDirty.getAndSet(false)) {
+            uploadAppleLutTexture(pendingAppleLutRef.get())
         }
         if (encoderDirty.getAndSet(false)) {
             syncEncoderEglSurface(pendingEncoderSinkRef.get())
@@ -1353,6 +1363,10 @@ void main() {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ltmBlurTexId)
         GLES30.glUniform1i(activeUniforms.uLtmBlurTexLoc, 2)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, appleLutTexId)
+        GLES30.glUniform1i(activeUniforms.uAppleLutTexLoc, 4)
 
         val burnActiveCrop = if (cfg.burnCropIntoExport && cfg.cropPreset != CropPreset.FULL) 1 else 0
 
@@ -1563,7 +1577,11 @@ void main() {
         var chosenBitDepth = 8
         var cfg: Egl14Config? = null
         var sharedCtx10 = EGL14.EGL_NO_CONTEXT
-        if (sink.bitDepth >= 10) {
+        // Legacy Qualcomm OMX HEVC encoders (e.g. OMX.qcom.video.encoder.hevc on Snapdragon 870)
+        // reject HAL_PIXEL_FORMAT_RGBA_1010102 (0x2B) with "Color format is not recoganized" / ETBProxy failure.
+        // Feed RGBA_8888 into the Main10 HLG encoder on OMX.qcom.* so recording actually outputs frames.
+        val isLegacyOmxQcom = sink.codecName?.startsWith("OMX.qcom.", ignoreCase = true) == true
+        if (sink.bitDepth >= 10 && !isLegacyOmxQcom) {
             val cfg10 = choose10BitEgl14Config(display)
             if (cfg10 == null) {
                 val msg = "No 10-bit EGLConfig available for HDR encoder surface"
@@ -1610,7 +1628,7 @@ void main() {
         firstEncoderSensorTsNs = 0L
         lastEncoderPtsNs = 0L
         encodedFrameCounter = 0L
-        ErebusLogger.i(TAG, "Encoder EGLSurface ready (${sink.width}x${sink.height} reqBits=${sink.bitDepth} eglBits=$chosenBitDepth)")
+        ErebusLogger.i(TAG, "Encoder EGLSurface ready (${sink.width}x${sink.height} reqBits=${sink.bitDepth} eglBits=$chosenBitDepth codec=${sink.codecName ?: "unknown"})")
     }
 
     private fun renderActiveEncoderFrameIfReady(cfg: GlMonitoringConfig, effectiveRot: Int, sensorTsNs: Long, useOes: Boolean) {
@@ -1662,6 +1680,9 @@ void main() {
             GLES30.glUniform1i(encUniforms.uLtmBlurTexLoc, 2)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, quadTexId)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, appleLutTexId)
+            GLES30.glUniform1i(encUniforms.uAppleLutTexLoc, 4)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glUniform1i(encUniforms.uScopeModeLoc, 0)
             val burnEncoderCrop = cfg.burnCropIntoExport && cfg.cropPreset != CropPreset.FULL
@@ -1770,11 +1791,33 @@ void main() {
         }
     }
 
+    private fun uploadAppleLutTexture(lut: CubeLut3D?) {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, appleLutTexId)
+        if (lut == null || lut.size < 2) {
+            appleLutUploaded = false
+            currentAppleLutSize = 0
+            return
+        }
+        val halves = lut.toRgb16FBuffer()
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB16F,
+            lut.size, lut.size, lut.size, 0,
+            GLES30.GL_RGB, GLES30.GL_HALF_FLOAT, halves
+        )
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 4)
+        currentAppleLutSize = lut.size
+        appleLutUploaded = true
+    }
+
     private fun uploadLutTexture(lut: CubeLut3D?) {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
         if (lut == null) {
             lutUploaded = false
+        appleLutUploaded = false
+        currentAppleLutSize = 0
             currentLutSize = 0
             return
         }
@@ -1860,9 +1903,7 @@ void main() {
         GLES30.glUniform1i(u.uUseQuadTexLoc, if (quadActive) 1 else 0)
         GLES30.glUniform1i(u.uQuadTexLoc, 3)
         GLES30.glUniform1f(u.uAppleExpCompLoc, cfg.appleExpCompGain)
-        GLES30.glUniform1f(u.uAppleContrastLoc, cfg.appleContrast)
-        GLES30.glUniform1f(u.uAppleSatBoostLoc, cfg.appleSatBoost)
-        GLES30.glUniform1f(u.uAppleWarmthLoc, cfg.appleWarmth)
+        GLES30.glUniform1i(u.uAppleLutSizeLoc, if (cfg.appleModeEnabled && !cfg.appleHdrHlg && appleLutUploaded) currentAppleLutSize else 0)
         GLES30.glUniform1i(u.uAppleFaceValidLoc, if (cfg.appleFaceValid) 1 else 0)
         GLES30.glUniform4f(
             u.uAppleFaceRectLoc,
@@ -1891,12 +1932,13 @@ void main() {
     }
 
     private fun initTexturesAndScopeFbo() {
-        val texIds = IntArray(4)
-        GLES30.glGenTextures(4, texIds, 0)
+        val texIds = IntArray(5)
+        GLES30.glGenTextures(5, texIds, 0)
         rawTexId = texIds[0]
         lutTexId = texIds[1]
         scopeColorTexId = texIds[2]
         oesTexId = texIds[3]
+        appleLutTexId = texIds[4]
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
@@ -1911,6 +1953,13 @@ void main() {
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, appleLutTexId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)

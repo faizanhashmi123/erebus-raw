@@ -32,42 +32,32 @@ class ErebusSoundEffects(context: Context) {
     @Volatile
     var enabled: Boolean = true
 
-    private val audioManager: AudioManager? =
-        runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+    private val appContext: Context = context.applicationContext
+    @Volatile
+    private var audioManager: AudioManager? = null
 
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ErebusSoundFx").apply { isDaemon = true }
     }
     private val released = AtomicBoolean(false)
 
-    private var shutterPcm: ShortArray? = null
-    private var tickPcm: ShortArray? = null
-    private var recordStartPcm: ShortArray? = null
-
-    init {
-        executor.execute {
-            shutterPcm = synthesizeLeafShutterClick(44_100)
-            tickPcm = synthesizeDialTick(44_100)
-            recordStartPcm = synthesizeRecordTone(44_100)
-        }
-    }
+    @Volatile private var shutterPcm: ShortArray? = null
+    @Volatile private var tickPcm: ShortArray? = null
+    @Volatile private var recordStartPcm: ShortArray? = null
 
     fun playShutterClick(anchor: View? = null) {
         triggerHaptic(anchor, HapticFeedbackConstants.CONTEXT_CLICK)
-        val pcm = shutterPcm ?: return
-        playShortPcm(pcm)
+        playLazy { shutterPcm ?: synthesizeLeafShutterClick(44_100).also { shutterPcm = it } }
     }
 
     fun playRecordCue(anchor: View? = null) {
         triggerHaptic(anchor, HapticFeedbackConstants.LONG_PRESS)
-        val pcm = recordStartPcm ?: return
-        playShortPcm(pcm)
+        playLazy { recordStartPcm ?: synthesizeRecordTone(44_100).also { recordStartPcm = it } }
     }
 
     fun playTick(anchor: View? = null) {
         triggerHaptic(anchor, HapticFeedbackConstants.CLOCK_TICK)
-        val pcm = tickPcm ?: return
-        playShortPcm(pcm)
+        playLazy { tickPcm ?: synthesizeDialTick(44_100).also { tickPcm = it } }
     }
 
     fun release() {
@@ -81,15 +71,18 @@ class ErebusSoundEffects(context: Context) {
 
     private fun isAudioAllowed(): Boolean {
         if (!enabled || released.get()) return false
-        val am = audioManager ?: return false
+        val am = audioManager ?: runCatching {
+            appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        }.getOrNull()?.also { audioManager = it } ?: return false
         return am.ringerMode == AudioManager.RINGER_MODE_NORMAL
     }
 
-    private fun playShortPcm(samples: ShortArray) {
+    private fun playLazy(provider: () -> ShortArray) {
         if (!isAudioAllowed()) return
         runCatching {
             executor.execute {
                 if (released.get() || !isAudioAllowed()) return@execute
+                val samples = provider()
                 var track: AudioTrack? = null
                 try {
                     val bytes = samples.size * 2

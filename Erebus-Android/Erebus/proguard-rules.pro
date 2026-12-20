@@ -1,21 +1,54 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Preserve line numbers for crash stack traces
+-keepattributes LineNumberTable,SourceFile,*Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep all JNI native methods and their owning classes
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
--keepattributes LineNumberTable,SourceFile
+# Keep classes & callbacks looked up via JNI FindClass / GetMethodID / GetFieldID
+-keep class com.erebus.raw.camera.NativeCamera { *; }
+-keep class com.erebus.raw.camera.NativeCamera$* { *; }
+-keep class com.erebus.raw.camera.NativeCameraBuffer { *; }
+-keep class com.erebus.raw.camera.NativeCameraInfo { *; }
+-keep class com.erebus.raw.camera.NativeCameraMetadata { *; }
+-keep class com.erebus.raw.camera.NativeCameraSessionBridge { *; }
+-keep class com.erebus.raw.camera.NativeCameraManager { *; }
+-keep class com.erebus.raw.camera.NativeCameraSessionListener { *; }
+-keep class com.erebus.raw.camera.VideoRecordingStats { *; }
+-keep class com.erebus.raw.processor.ContainerMetadata { *; }
+-keep class com.erebus.raw.processor.NativeProcessor { *; }
+-keep class com.erebus.raw.processor.NativeProcessor$* { *; }
+-keep class com.erebus.raw.processor.PostProcessWorker { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep Camera2 callbacks in case OEM frameworks invoke/inspect them
+-keep class * extends android.hardware.camera2.CameraDevice$StateCallback { *; }
+-keep class * extends android.hardware.camera2.CameraCaptureSession$StateCallback { *; }
+-keep class * extends android.hardware.camera2.CameraCaptureSession$CaptureCallback { *; }
+
+# Keep Kotlin enums (values / valueOf used for prefs & reflection)
+-keepclassmembers enum com.erebus.raw.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Keep Moshi / reflection-serialized data models
+-keep class com.squareup.moshi.** { *; }
+-keep @com.squareup.moshi.JsonClass class * { *; }
+-keepclassmembers class * {
+    @com.squareup.moshi.Json <fields>;
+}
+
+# Keep WorkManager workers
+-keep class * extends androidx.work.Worker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class * extends androidx.work.CoroutineWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
+# Suppress harmless warnings for optional transitive refs
+-dontwarn org.apache.commons.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**

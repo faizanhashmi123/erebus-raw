@@ -49,11 +49,7 @@ class SplashActivity : AppCompatActivity() {
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (!intent.getBooleanExtra("stay_for_test", false)) {
-            if (hasCamera) {
-                routeNext()
-            } else {
-                handler.postDelayed({ routeNext() }, 120L)
-            }
+            routeNext()
         }
     }
 

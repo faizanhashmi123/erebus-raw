@@ -377,13 +377,39 @@ class CinemaUiStateTest {
         )
         assertTrue(DynamicCapabilityResolver.availableCurvesFor(CaptureMode.APPLE).isEmpty())
         assertEquals(
-            listOf("Natural", "Rich", "Warm", "Cool", "Vivid", "Mono", "Film"),
-            AppleLookPreset.entries.map { it.label }
+            listOf("Standard", "Vivid", "Vivid Warm", "Dramatic", "Mono", "Noir"),
+            AppleLookPreset.entries.filter { it.isStripPreset }.map { it.label }
         )
-        assertEquals("Natural", appleState.homeTileDisplayValue(ParameterTile.LUT))
+        assertEquals(AppleLookPreset.NATURAL, AppleLookPreset.fromId("rich"))
+        assertEquals(AppleLookPreset.NATURAL, AppleLookPreset.fromId("warm"))
+        assertEquals(AppleLookPreset.NATURAL, AppleLookPreset.fromId("cool"))
+        assertEquals(AppleLookPreset.NATURAL, AppleLookPreset.fromId("film"))
+        assertEquals("Standard", appleState.homeTileDisplayValue(ParameterTile.LUT))
         assertEquals(ControlStateKind.DEFAULT, appleState.controlState(ParameterTile.LUT))
-        val richState = appleState.copy(appleLookPreset = AppleLookPreset.RICH)
-        assertEquals("Rich", richState.homeTileDisplayValue(ParameterTile.LUT))
-        assertEquals(ControlStateKind.MANUAL, richState.controlState(ParameterTile.LUT))
+        val vividState = appleState.copy(appleLookPreset = AppleLookPreset.VIVID)
+        assertEquals("Vivid", vividState.homeTileDisplayValue(ParameterTile.LUT))
+        assertEquals(ControlStateKind.MANUAL, vividState.controlState(ParameterTile.LUT))
+
+        // Validate any bundled APPLE .lut assets when present (skipped cleanly before user supplies files)
+        val appleLutDir = listOf(
+            java.io.File("src/main/assets/luts/apple"),
+            java.io.File("Erebus-Android/Erebus/src/main/assets/luts/apple")
+        ).firstOrNull { it.isDirectory }
+        if (appleLutDir != null) {
+            for (preset in AppleLookPreset.entries) {
+                val asset = preset.lutAsset ?: continue
+                val f = java.io.File(appleLutDir, java.io.File(asset).name)
+                if (!f.isFile) continue
+                val lut = f.inputStream().use { com.erebus.raw.monitoring.CubeLutParser.parseBinary(it, preset.label) }
+                assertEquals("Expected 33^3 LUT for ${preset.id}", 33, lut.size)
+                if (preset in setOf(AppleLookPreset.MONO, AppleLookPreset.NOIR, AppleLookPreset.SILVERTONE)) {
+                    val out = FloatArray(3)
+                    lut.sampleTrilinear(0f, 0f, 0f, out)
+                    assertTrue("${preset.id} black corner=$out", out.all { it <= 0.02f })
+                    lut.sampleTrilinear(1f, 1f, 1f, out)
+                    assertTrue("${preset.id} white corner=$out", out.all { it >= 0.98f })
+                }
+            }
+        }
     }
 }

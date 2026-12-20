@@ -2866,7 +2866,9 @@ class CinemaCameraActivity : AppCompatActivity(),
                             uiState = uiState.copy(appleHdrEnabled = false)
                             showBanner("10-bit HEVC Main10 unavailable; using SDR")
                         } else {
-                            uiState = uiState.copy(appleHdrEnabled = true)
+                            // APPLE LUT filters are SDR-only; turning HDR on resets filter to Standard.
+                            uiState = uiState.copy(appleHdrEnabled = true, appleLookPreset = AppleLookPreset.NATURAL)
+                            glRenderer?.setAppleCubeLut(null)
                         }
                         persistMonitoringPrefs()
                         renderState()
@@ -3464,22 +3466,38 @@ class CinemaCameraActivity : AppCompatActivity(),
         if (mode == CaptureMode.APPLE) {
             val accentByPreset = mapOf(
                 AppleLookPreset.NATURAL to 0xFFE5E7EB.toInt(),
-                AppleLookPreset.RICH to 0xFFF59E0B.toInt(),
-                AppleLookPreset.WARM to 0xFFFB923C.toInt(),
-                AppleLookPreset.COOL to 0xFF60A5FA.toInt(),
                 AppleLookPreset.VIVID to 0xFFF43F5E.toInt(),
+                AppleLookPreset.VIVID_WARM to 0xFFFB923C.toInt(),
+                AppleLookPreset.VIVID_COOL to 0xFF60A5FA.toInt(),
+                AppleLookPreset.DRAMATIC to 0xFFF59E0B.toInt(),
+                AppleLookPreset.DRAMATIC_WARM to 0xFFD97706.toInt(),
+                AppleLookPreset.DRAMATIC_COOL to 0xFF38BDF8.toInt(),
                 AppleLookPreset.MONO to 0xFF9CA3AF.toInt(),
-                AppleLookPreset.FILM to 0xFFD97706.toInt()
+                AppleLookPreset.SILVERTONE to 0xFFD1D5DB.toInt(),
+                AppleLookPreset.NOIR to 0xFF6B7280.toInt()
             )
-            for (preset in AppleLookPreset.entries) {
+            val availablePresets = AppleLookPreset.entries.filter { preset ->
+                val asset = preset.lutAsset
+                if (asset == null) true else hasAsset(asset)
+            }
+            for (preset in availablePresets) {
                 addLookCard("apple:${preset.id}", preset.label, accentByPreset[preset]) {
-                    uiState = uiState.copy(appleLookPreset = preset, lutEnabled = false)
+                    val turningOffHdr = preset != AppleLookPreset.NATURAL && uiState.appleHdrEnabled
+                    uiState = uiState.copy(
+                        appleLookPreset = preset,
+                        appleHdrEnabled = if (preset != AppleLookPreset.NATURAL) false else uiState.appleHdrEnabled,
+                        lutEnabled = false
+                    )
+                    if (turningOffHdr) {
+                        showBanner("Filters use SDR")
+                    }
+                    ensureActiveAppleLutLoaded()
                     persistMonitoringPrefs()
                     refreshLutUiFast()
                 }
             }
             lookCardThumbViews = thumbMap
-            renderAppleLookThumbsAsync(thumbMap)
+            renderAppleLookThumbsAsync(thumbMap, availablePresets)
             return
         }
 
@@ -3615,28 +3633,88 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
-    private fun renderAppleLookThumbsAsync(views: Map<String, Pair<ImageView, View>>) {
+    private val appleLutCache = java.util.concurrent.ConcurrentHashMap<String, CubeLut3D>()
+
+    private fun hasAsset(path: String): Boolean =
+        runCatching { assets.open(path).use { true } }.getOrDefault(false)
+
+    private fun loadAppleLutCached(preset: AppleLookPreset): CubeLut3D? {
+        val assetPath = preset.lutAsset ?: return null
+        appleLutCache[assetPath]?.let { return it }
+        val parsed = runCatching {
+            assets.open(assetPath).use { CubeLutParser.parseBinary(it, fallbackTitle = preset.label) }
+        }.getOrNull() ?: return null
+        appleLutCache[assetPath] = parsed
+        return parsed
+    }
+
+    private fun ensureActiveAppleLutLoaded() {
+        if (uiState.captureMode != CaptureMode.APPLE || uiState.appleHdrEnabled) {
+            glRenderer?.setAppleCubeLut(null)
+            return
+        }
+        val preset = uiState.appleLookPreset
+        val assetPath = preset.lutAsset
+        if (assetPath == null) {
+            glRenderer?.setAppleCubeLut(null)
+            return
+        }
+        appleLutCache[assetPath]?.let {
+            glRenderer?.setAppleCubeLut(it)
+            glSurfaceView?.requestRender()
+            return
+        }
+        runInBackground {
+            val loaded = loadAppleLutCached(preset)
+            postToMainIfAlive {
+                if (uiState.captureMode == CaptureMode.APPLE && !uiState.appleHdrEnabled && uiState.appleLookPreset == preset) {
+                    glRenderer?.setAppleCubeLut(loaded)
+                    glSurfaceView?.requestRender()
+                }
+            }
+        }
+    }
+
+    private fun renderAppleLookThumbsAsync(
+        views: Map<String, Pair<ImageView, View>>,
+        presets: List<AppleLookPreset> = AppleLookPreset.entries
+    ) {
         val photo = activeRefPhoto
         runInBackground {
-            val ref = runCatching { LookThumbnailGenerator.loadScaledReferenceBitmap(assets, photo) }.getOrNull()
+            val rawRef = runCatching { LookThumbnailGenerator.loadScaledReferenceBitmap(assets, photo) }.getOrNull()
                 ?: return@runInBackground
-            val out = AppleLookPreset.entries.associate { "apple:${it.id}" to appleLookBitmap(ref, it) }
+            val ref = if (rawRef.width > 160) {
+                val h = ((160f * rawRef.height) / rawRef.width).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(rawRef, 160, h, true)
+            } else rawRef
+            val out = presets.associate { preset ->
+                "apple:${preset.id}" to appleLookBitmap(ref, loadAppleLutCached(preset))
+            }
             postToMainIfAlive { for ((k, bmp) in out) views[k]?.first?.setImageBitmap(bmp) }
         }
     }
 
-    private fun appleLookBitmap(src: Bitmap, p: AppleLookPreset): Bitmap {
-        val c = p.contrast
-        val t = 128f * (1f - c)
-        val contrast = android.graphics.ColorMatrix(floatArrayOf(
-            c, 0f, 0f, 0f, t,  0f, c, 0f, 0f, t,  0f, 0f, c, 0f, t,  0f, 0f, 0f, 1f, 0f))
-        val sat = android.graphics.ColorMatrix().apply { setSaturation(p.satBoost) }
-        val warm = android.graphics.ColorMatrix(floatArrayOf(
-            1f + p.warmth, 0f, 0f, 0f, 0f,  0f, 1f, 0f, 0f, 0f,  0f, 0f, 1f - p.warmth, 0f, 0f,  0f, 0f, 0f, 1f, 0f))
-        val cm = android.graphics.ColorMatrix().apply { postConcat(sat); postConcat(contrast); postConcat(warm) }
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        android.graphics.Canvas(out).drawBitmap(src, 0f, 0f,
-            android.graphics.Paint().apply { colorFilter = android.graphics.ColorMatrixColorFilter(cm) })
+    private fun appleLookBitmap(src: Bitmap, lut: CubeLut3D?): Bitmap {
+        if (lut == null || lut.size < 2) return src
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        val outRgb = FloatArray(3)
+        val inv = 1f / 255f
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = ((c ushr 16) and 0xFF) * inv
+            val g = ((c ushr 8) and 0xFF) * inv
+            val b = (c and 0xFF) * inv
+            lut.sampleTrilinear(r, g, b, outRgb)
+            val rr = (outRgb[0].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val gg = (outRgb[1].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            val bb = (outRgb[2].coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+            pixels[i] = (c and -0x1000000) or (rr shl 16) or (gg shl 8) or bb
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
         return out
     }
 
@@ -4735,6 +4813,16 @@ class CinemaCameraActivity : AppCompatActivity(),
             effCustomRecToTgt = null
         }
 
+        if (uiState.captureMode == CaptureMode.APPLE && !uiState.appleHdrEnabled && uiState.appleLookPreset.lutAsset != null) {
+            val cachedApple = appleLutCache[uiState.appleLookPreset.lutAsset]
+            if (cachedApple != null) {
+                glRenderer?.setAppleCubeLut(cachedApple)
+            } else {
+                ensureActiveAppleLutLoaded()
+            }
+        } else {
+            glRenderer?.setAppleCubeLut(null)
+        }
         val allowProScopes = uiState.captureMode != CaptureMode.APPLE
         glRenderer?.updateMonitoringConfig(
             GlMonitoringConfig(
@@ -4766,9 +4854,6 @@ class CinemaCameraActivity : AppCompatActivity(),
                 appleModeEnabled = uiState.captureMode == CaptureMode.APPLE,
                 appleHdrHlg = uiState.captureMode == CaptureMode.APPLE && uiState.appleHdrEnabled,
                 appleExpCompGain = if (uiState.captureMode == CaptureMode.APPLE && uiState.autoExposure) 1.41421356f else 1.0f,
-                appleContrast = uiState.appleLookPreset.contrast,
-                appleSatBoost = uiState.appleLookPreset.satBoost,
-                appleWarmth = uiState.appleLookPreset.warmth,
                 appleFaceValid = appleFaceValid,
                 appleFaceRect = appleFaceRect.copyOf(),
                 appleFaceGain = appleFaceGainEma
@@ -5948,6 +6033,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 startMonoNs = startResult.startMonoNs,
                 targetFps = ExposureMath.exactFpsValue(uiState.fps),
                 bitDepth = encodeBitDepth,
+                codecName = startResult.codecName,
                 onSurfaceSetupFailed = { reason ->
                     ErebusLogger.e(TAG, "APPLE encoder EGL setup failed (useHdr=$useHdr): $reason")
                     postToMainIfAlive {
@@ -6231,6 +6317,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 startMonoNs = startResult.startMonoNs,
                 targetFps = ExposureMath.exactFpsValue(uiState.fps),
                 bitDepth = startResult.bitDepth,
+                codecName = startResult.codecName,
                 onFrameEncoded = { recorder.noteFrameSubmitted() }
             ),
             glSurfaceView
