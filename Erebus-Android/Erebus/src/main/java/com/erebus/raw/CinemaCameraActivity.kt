@@ -823,9 +823,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             stopRecordingSession(reason = "Activity paused")
         }
         releaseWarmupResources()
-        glSurfaceView?.onPause()
         unregisterBurstGyroSensor()
         teardownCamera()
+        glSurfaceView?.onPause()
         super.onPause()
     }
 

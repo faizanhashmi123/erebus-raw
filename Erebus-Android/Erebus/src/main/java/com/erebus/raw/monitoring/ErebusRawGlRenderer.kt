@@ -1133,10 +1133,22 @@ void main() {
     private var ltmUseFloatFbo = false
     private var quadVboId = 0
 
+    private data class PendingOesRequest(
+        val width: Int,
+        val height: Int,
+        val sensorOrientDeg: Int,
+        val hwFps: Double,
+        val targetFps: Double,
+        val glView: GLSurfaceView,
+        val onSurfaceReady: (SurfaceTexture) -> Unit
+    )
+
     @Volatile
     private var externalOesActive = false
     @Volatile
     private var externalSurfaceTexture: SurfaceTexture? = null
+    @Volatile
+    private var pendingOesRequest: PendingOesRequest? = null
     private var externalOesWidth = 1920
     private var externalOesHeight = 1080
     private var externalOesSensorOrientDeg = 90
@@ -1174,6 +1186,29 @@ void main() {
         firstFrameNotified.set(false)
     }
 
+    private fun fulfillPendingOesRequestOnGlThread() {
+        if (oesTexId == 0 || oesProgramId == 0) return
+        val req = pendingOesRequest ?: return
+        pendingOesRequest = null
+        externalOesWidth = req.width
+        externalOesHeight = req.height
+        externalOesSensorOrientDeg = req.sensorOrientDeg
+        externalOesHwFps = req.hwFps
+        externalOesTargetFps = req.targetFps
+        runCatching { externalSurfaceTexture?.setOnFrameAvailableListener(null) }
+        runCatching { externalSurfaceTexture?.release() }
+        val st = SurfaceTexture(oesTexId).apply {
+            setDefaultBufferSize(externalOesWidth, externalOesHeight)
+            setOnFrameAvailableListener { req.glView.requestRender() }
+        }
+        externalSurfaceTexture = st
+        externalOesActive = true
+        frameInts[0] = externalOesWidth
+        frameInts[1] = externalOesHeight
+        frameInts[5] = externalOesSensorOrientDeg
+        req.onSurfaceReady(st)
+    }
+
     fun enableExternalOesSource(
         width: Int,
         height: Int,
@@ -1191,23 +1226,29 @@ void main() {
         lastOesEncoderSrcTsNs = 0L
         haveValidFrame = false
         firstFrameNotified.set(false)
-        glView?.queueEvent {
-            runCatching { externalSurfaceTexture?.release() }
-            val st = SurfaceTexture(oesTexId).apply {
-                setDefaultBufferSize(externalOesWidth, externalOesHeight)
-                setOnFrameAvailableListener { glView.requestRender() }
+        if (glView == null) return
+        pendingOesRequest = PendingOesRequest(
+            width = externalOesWidth,
+            height = externalOesHeight,
+            sensorOrientDeg = externalOesSensorOrientDeg,
+            hwFps = externalOesHwFps,
+            targetFps = externalOesTargetFps,
+            glView = glView,
+            onSurfaceReady = onSurfaceReady
+        )
+        glView.queueEvent {
+            // If GL textures aren't created yet (cold launch before onSurfaceCreated),
+            // keep pendingOesRequest so onSurfaceCreated() creates SurfaceTexture(realOesTexId)
+            // instead of a broken SurfaceTexture(0).
+            if (oesTexId != 0 && oesProgramId != 0) {
+                fulfillPendingOesRequestOnGlThread()
             }
-            externalSurfaceTexture = st
-            externalOesActive = true
-            frameInts[0] = externalOesWidth
-            frameInts[1] = externalOesHeight
-            frameInts[5] = externalOesSensorOrientDeg
-            onSurfaceReady(st)
         }
-        glView?.requestRender()
+        glView.requestRender()
     }
 
     fun disableExternalOesSource(glView: GLSurfaceView?) {
+        pendingOesRequest = null
         externalOesActive = false
         lastOesEncoderSrcTsNs = 0L
         haveValidFrame = false
@@ -1320,6 +1361,15 @@ void main() {
         }
         if (pendingEncoderSinkRef.get() != null) {
             encoderDirty.set(true)
+        }
+        if (pendingOesRequest != null && oesTexId != 0 && oesProgramId != 0) {
+            fulfillPendingOesRequestOnGlThread()
+        } else if (externalOesActive && externalSurfaceTexture != null) {
+            // Stale SurfaceTexture belonged to the destroyed EGL context; clear so nothing samples a dead id.
+            runCatching { externalSurfaceTexture?.setOnFrameAvailableListener(null) }
+            runCatching { externalSurfaceTexture?.release() }
+            externalSurfaceTexture = null
+            externalOesActive = false
         }
     }
 
