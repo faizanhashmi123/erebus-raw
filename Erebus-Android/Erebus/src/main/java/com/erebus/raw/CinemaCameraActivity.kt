@@ -2052,7 +2052,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         if (mode == CaptureMode.APPLE) {
             val roundFps = kotlin.math.round(fps).toInt().coerceIn(24, 30)
             val want4k = uiState.appleVideoResolution == NormalVideoResolution.UHD_4K
-            val (tgtW, tgtH) = resolveSupportedOesVideoSize(camCap.cameraId, want4k)
+            val (tgtW, tgtH) = resolveSupportedOesVideoSize(camCap.parentLogicalCameraId ?: camCap.cameraId, want4k)
             return HighSpeedVideoConfig(tgtW, tgtH, roundFps, roundFps) to false
         }
         return null
@@ -2284,14 +2284,17 @@ class CinemaCameraActivity : AppCompatActivity(),
                             if (probeGen != cameraProbeGeneration.get() || isActivityStoppedOrDead()) {
                                 return@enableExternalOesSource
                             }
+                            val openCamId = camCap.parentLogicalCameraId ?: camCap.cameraId
+                            val physicalChildId = if (camCap.parentLogicalCameraId != null) camCap.cameraId else null
                             val session = HighSpeedLogCameraSession(
                                 context = this,
-                                cameraId = camCap.cameraId,
+                                cameraId = openCamId,
                                 config = hsCfg,
                                 sharedHandler = controller.cameraHandler,
                                 useConstrainedHighSpeed = useConstrainedHighSpeed,
                                 aeTargetFpsRanges = camCap.aeTargetFpsRanges,
                                 useUncookedIsp = uiState.captureMode == CaptureMode.APPLE,
+                                physicalCameraId = physicalChildId,
                                 onReady = {
                                     postToMainIfAlive {
                                         if (probeGen != cameraProbeGeneration.get()) return@postToMainIfAlive
@@ -2301,12 +2304,26 @@ class CinemaCameraActivity : AppCompatActivity(),
                                     }
                                 },
                                 onFailed = { reason ->
-                                    ErebusLogger.w(TAG, "HighSpeedLogCameraSession failed: $reason")
+                                    ErebusLogger.w(TAG, "HighSpeedLogCameraSession failed (open=$openCamId phys=$physicalChildId): $reason")
                                     postToMainIfAlive {
                                         if (probeGen != cameraProbeGeneration.get()) return@postToMainIfAlive
-                                        showBanner("High-Speed ${hsCfg.fpsMax}p failed ($reason); falling back to 30p")
-                                        uiState = applyFps(30.0, syncSession = false)
-                                        setupTextureAndOpenCamera()
+                                        val fallbackMainId = capabilityReport?.featureGate?.selectedCameraId
+                                        when {
+                                            hsCfg.fpsMax > 30 -> {
+                                                showBanner("High-Speed ${hsCfg.fpsMax}p failed ($reason); falling back to 30p")
+                                                uiState = applyFps(30.0, syncSession = false)
+                                                setupTextureAndOpenCamera()
+                                            }
+                                            !fallbackMainId.isNullOrBlank() && camCap.cameraId != fallbackMainId -> {
+                                                showBanner("Lens unavailable on this device ($reason); returning to Main")
+                                                switchToCameraSensor(fallbackMainId)
+                                            }
+                                            else -> {
+                                                uiState = uiState.copy(cameraStarting = false, cameraFailedMessage = reason)
+                                                showBanner("Camera failed ($reason)")
+                                                renderState()
+                                            }
+                                        }
                                     }
                                 }
                             )
@@ -4384,8 +4401,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         val canAf = !uiState.afLocked && uiState.autoFocus
         val canAe = uiState.autoExposure && !uiState.aeLocked
         if (canAf || canAe) {
+            val effectiveNx = if (isFrontCameraActive(uiState)) (1f - nx) else nx
             val (sx, sy) = CameraOrientationMath.viewfinderTapToSensorUv(
-                nx, ny, currentEffectiveRotationDeg(uiState)
+                effectiveNx, ny, currentEffectiveRotationDeg(uiState)
             )
             runCatching {
                 val pt = PointF(sx, sy)
@@ -4393,7 +4411,11 @@ class CinemaCameraActivity : AppCompatActivity(),
                 nativeCamera?.activateCameraSettings()
             }
             highSpeedSession?.setFocusAndMeteringPoint(sx, sy, triggerAf = canAf, meterAe = canAe)
-            hardwareCameraController?.updateControls(buildCameraControlParams(uiState))
+            val tapParams = buildCameraControlParams(uiState).copy(
+                focusRegionNormX = effectiveNx,
+                focusRegionNormY = ny
+            )
+            hardwareCameraController?.triggerTapToFocus(tapParams)
         }
         focusReticleView.visibility = View.VISIBLE
         val size = focusReticleView.width.takeIf { it > 0 } ?: 112

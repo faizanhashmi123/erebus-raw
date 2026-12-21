@@ -280,10 +280,13 @@ object CameraCapabilityProbe {
                 dedupedRear.add(cam)
             } else {
                 val existing = dedupedRear[dupIdx]
-                // Prefer physical child over logical wrapper when both match so setPhysicalCameraId works cleanly
-                if (cam.parentLogicalCameraId != null && existing.parentLogicalCameraId == null) {
+                // Never overwrite the active/preferred logical main wrapper with a hidden physical child:
+                // otherwise Main isn't highlighted on launch and tapping it tries to open a non-openable child ID.
+                if (existing.cameraId == preferredMainId) {
+                    // Keep preferredMainId intact.
+                } else if (cam.cameraId == preferredMainId) {
                     dedupedRear[dupIdx] = cam
-                } else if (cam.cameraId == preferredMainId && existing.parentLogicalCameraId == null) {
+                } else if (cam.parentLogicalCameraId != null && existing.parentLogicalCameraId == null) {
                     dedupedRear[dupIdx] = cam
                 }
             }

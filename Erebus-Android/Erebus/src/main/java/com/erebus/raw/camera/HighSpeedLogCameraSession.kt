@@ -56,6 +56,7 @@ class HighSpeedLogCameraSession(
     private val useConstrainedHighSpeed: Boolean = true,
     private val aeTargetFpsRanges: List<Pair<Int, Int>> = emptyList(),
     private val useUncookedIsp: Boolean = false,
+    private val physicalCameraId: String? = null,
     private val onReady: () -> Unit,
     private val onFailed: (String) -> Unit
 ) {
@@ -82,7 +83,8 @@ class HighSpeedLogCameraSession(
         val faceDetectMode: Int,
         val awbLockSupported: Boolean,
         val aeLockSupported: Boolean,
-        val supportsVideoAf: Boolean
+        val supportsVideoAf: Boolean,
+        val supportsAutoAf: Boolean
     )
 
     private var ownedThread: HandlerThread? = null
@@ -101,7 +103,19 @@ class HighSpeedLogCameraSession(
     private var tapMeteringRect: MeteringRectangle? = null
     private var tapMeterAe: Boolean = true
     private var tapFocusUntilMs: Long = 0L
+    private var tapAfOneShotActive: Boolean = false
     private var regularCaptureCallback: CameraCaptureSession.CaptureCallback? = null
+    private val resumeContinuousAfRunnable = Runnable {
+        if (closed) return@Runnable
+        val dev = cameraDevice ?: return@Runnable
+        val reg = regularSession ?: return@Runnable
+        val surf = outputSurface ?: return@Runnable
+        val h = handler ?: return@Runnable
+        if (tapAfOneShotActive) {
+            tapAfOneShotActive = false
+            applyRegularRepeating(dev, reg, surf, h, triggerAfNow = false)
+        }
+    }
 
     // Smooth face-priority AE metering state (accessed on camera handler thread only)
     private var activeFaceAeRect: MeteringRectangle? = null
@@ -178,7 +192,13 @@ class HighSpeedLogCameraSession(
             return
         }
         cachedCaps = runCatching {
-            val chars = mgr.getCameraCharacteristics(cameraId)
+            val physId = physicalCameraId
+            val chars = if (!physId.isNullOrBlank()) {
+                runCatching { mgr.getCameraCharacteristics(physId) }.getOrNull()
+                    ?: mgr.getCameraCharacteristics(cameraId)
+            } else {
+                mgr.getCameraCharacteristics(cameraId)
+            }
             val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
             val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
@@ -206,7 +226,8 @@ class HighSpeedLogCameraSession(
                 },
                 awbLockSupported = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) ?: true,
                 aeLockSupported = chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) ?: true,
-                supportsVideoAf = afModes?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO) != false
+                supportsVideoAf = afModes?.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO) != false,
+                supportsAutoAf = afModes?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
             )
         }.onFailure { err ->
             ErebusLogger.w(TAG, "Failed to cache camera characteristics for $cameraId: ${err.message}")
@@ -297,6 +318,12 @@ class HighSpeedLogCameraSession(
         val surf = outputSurface ?: return
         val h = handler ?: return
         h.post {
+            if (!autoFocus) {
+                tapAfOneShotActive = false
+                tapMeteringRect = null
+                tapFocusUntilMs = 0L
+                h.removeCallbacks(resumeContinuousAfRunnable)
+            }
             if (!closed && cameraDevice === dev) {
                 if (hs != null && highSpeedSession === hs) applyRepeatingBurst(dev, hs, surf, h)
                 else if (reg != null && regularSession === reg) applyRegularRepeating(dev, reg, surf, h)
@@ -332,13 +359,19 @@ class HighSpeedLogCameraSession(
             tapMeteringRect = rect
             tapMeterAe = meterAe
             tapFocusUntilMs = SystemClock.elapsedRealtime() + TAP_PRIORITY_DURATION_MS
+            val shouldTriggerAf = triggerAf && autoFocus && caps.maxAfRegions > 0
+            tapAfOneShotActive = shouldTriggerAf && caps.supportsAutoAf
+            h.removeCallbacks(resumeContinuousAfRunnable)
+            if (tapAfOneShotActive) {
+                h.postDelayed(resumeContinuousAfRunnable, TAP_PRIORITY_DURATION_MS)
+            }
             // Clear stale face AE rect so the user's explicit tap takes immediate priority.
             activeFaceAeRect = null
             lastFaceCxNorm = -1f
             lastFaceCyNorm = -1f
             lastFaceSizeNorm = -1f
             if (reg != null && regularSession === reg) {
-                applyRegularRepeating(dev, reg, surf, h, triggerAfNow = triggerAf && autoFocus && caps.maxAfRegions > 0)
+                applyRegularRepeating(dev, reg, surf, h, triggerAfNow = shouldTriggerAf)
             } else if (hs != null && highSpeedSession === hs) {
                 applyRepeatingBurst(dev, hs, surf, h)
             }
@@ -354,9 +387,11 @@ class HighSpeedLogCameraSession(
         val h = handler ?: return
         h.post {
             if (closed || cameraDevice !== dev) return@post
-            if (tapMeteringRect == null) return@post
+            if (tapMeteringRect == null && !tapAfOneShotActive) return@post
             tapMeteringRect = null
             tapFocusUntilMs = 0L
+            tapAfOneShotActive = false
+            h.removeCallbacks(resumeContinuousAfRunnable)
             if (reg != null && regularSession === reg) applyRegularRepeating(dev, reg, surf, h)
             else if (hs != null && highSpeedSession === hs) applyRepeatingBurst(dev, hs, surf, h)
         }
@@ -483,6 +518,7 @@ class HighSpeedLogCameraSession(
         }
         h.post {
             closed = true
+            h.removeCallbacks(resumeContinuousAfRunnable)
             val dev = cameraDevice
             onClosedCallback = onClosed
             runCatching { regularSession?.stopRepeating() }
@@ -511,9 +547,11 @@ class HighSpeedLogCameraSession(
         camera: CameraDevice,
         surf: Surface,
         h: Handler,
-        allowCompanion: Boolean = true
+        allowCompanion: Boolean = true,
+        allowPhysicalId: Boolean = true
     ) {
         val usingCompanion = useConstrainedHighSpeed && allowCompanion && companionEncodeSurface != null
+        val usingPhysicalId = !useConstrainedHighSpeed && allowPhysicalId && !physicalCameraId.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
         val stateCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
                 if (closed) {
@@ -534,7 +572,7 @@ class HighSpeedLogCameraSession(
                 } else {
                     regularSession = session
                     if (applyRegularRepeating(camera, session, surf, h)) {
-                        ErebusLogger.i(TAG, "Regular OES variant active: fps=${config.fpsMax}")
+                        ErebusLogger.i(TAG, "Regular OES variant active: fps=${config.fpsMax} cam=$cameraId phys=${if (usingPhysicalId) physicalCameraId else "none"}")
                         onReady()
                     }
                 }
@@ -542,12 +580,17 @@ class HighSpeedLogCameraSession(
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 runCatching { session.close() }
+                if (!closed && usingPhysicalId) {
+                    ErebusLogger.w(TAG, "Regular OES configure with physicalCameraId=$physicalCameraId failed; retrying logical camera $cameraId")
+                    createSession(camera, surf, h, allowCompanion = allowCompanion, allowPhysicalId = false)
+                    return
+                }
                 if (!closed && usingCompanion) {
                     ErebusLogger.w(TAG, "Constrained HFR configure with companion surface failed; retrying preview-only")
                     runCatching { companionEncodeReader?.close() }
                     companionEncodeReader = null
                     companionEncodeSurface = null
-                    createSession(camera, surf, h, allowCompanion = false)
+                    createSession(camera, surf, h, allowCompanion = false, allowPhysicalId = allowPhysicalId)
                     return
                 }
                 if (!closed) {
@@ -577,9 +620,15 @@ class HighSpeedLogCameraSession(
                 }
             } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val outCfg = OutputConfiguration(surf).apply {
+                        if (usingPhysicalId) {
+                            runCatching { setPhysicalCameraId(physicalCameraId) }
+                                .onFailure { ErebusLogger.w(TAG, "setPhysicalCameraId($physicalCameraId) unsupported: ${it.message}") }
+                        }
+                    }
                     val cfg = SessionConfiguration(
                         SessionConfiguration.SESSION_REGULAR,
-                        listOf(OutputConfiguration(surf)),
+                        listOf(outCfg),
                         { r -> h.post(r) },
                         stateCallback
                     )
@@ -644,11 +693,13 @@ class HighSpeedLogCameraSession(
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(aeRect))
         }
         if (autoFocus) {
-            builder.set(
-                CaptureRequest.CONTROL_AF_MODE,
-                if (caps?.supportsVideoAf != false) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                else CameraMetadata.CONTROL_AF_MODE_AUTO
-            )
+            val useAutoAf = tapAfOneShotActive && caps?.supportsAutoAf == true
+            val afMode = when {
+                useAutoAf -> CameraMetadata.CONTROL_AF_MODE_AUTO
+                caps?.supportsVideoAf != false -> CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                else -> CameraMetadata.CONTROL_AF_MODE_AUTO
+            }
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, afTrigger)
         } else {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
@@ -729,11 +780,19 @@ class HighSpeedLogCameraSession(
                 session.setRepeatingRequest(builder.build(), callback, h)
                 if (triggerAfNow) {
                     runCatching {
+                        // Cancel any prior AF lock before firing START under AF_MODE_AUTO so the lens
+                        // motor actually scans to the tapped object on Qualcomm/Samsung/Pixel HALs.
+                        val cancelBuilder = buildRegularRequestBuilder(
+                            camera, surf, fpsRange, caps,
+                            afTrigger = CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
+                        )
+                        session.capture(cancelBuilder.build(), null, h)
                         val trigBuilder = buildRegularRequestBuilder(
                             camera, surf, fpsRange, caps,
                             afTrigger = CaptureRequest.CONTROL_AF_TRIGGER_START
                         )
                         session.capture(trigBuilder.build(), null, h)
+                        ErebusLogger.i(TAG, "Tap-to-focus AF scan started (autoAf=$tapAfOneShotActive)")
                     }.onFailure { err ->
                         ErebusLogger.w(TAG, "One-shot AF trigger failed: ${err.message}")
                     }

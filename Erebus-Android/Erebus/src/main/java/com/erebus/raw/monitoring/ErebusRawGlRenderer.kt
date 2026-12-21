@@ -174,6 +174,7 @@ uniform int uCfaPattern;    // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
 uniform int uRotationDeg;   // 0, 90, 180, 270
 uniform int uAspectRotationDeg; // 0, 90, 180, 270 for display/crop aspect
 uniform int uOesInvertY;    // 1 = invert top-down Y before uOesTexMatrix (standard SurfaceTexture), 0 = no invert
+uniform int uMirrorX;       // 1 = horizontal mirror for front/selfie preview
 uniform float uViewportAspect;
 uniform int uScopeMode;     // 0=display, 1=scope FBO (no overlays/zoom)
 
@@ -405,6 +406,9 @@ bool computeSensorUv(out vec2 outSensorUv) {
         uv = fitUv;
     }
     vec2 topDownUv = vec2(uv.x, 1.0 - uv.y);
+    if (uMirrorX == 1) {
+        topDownUv.x = 1.0 - topDownUv.x;
+    }
     if (uBurnCrop == 1) {
         topDownUv = uCropBounds.xy + topDownUv * cropSpan;
     }
@@ -859,6 +863,49 @@ vec2 mapOesUv(vec2 sensorUv) {
     return clamp(t.xy, 0.0, 1.0);
 }
 
+// Calibrated BT.709 YCbCr skin-tone refinement matching iPhone's natural golden-peach I-line (~49.5 deg).
+// Works consistently across Fitzpatrick I-VI (fair, olive, brown, deep dark) without washing out
+// melanin-rich skin, over-saturating fair skin, or shifting non-skin colors (reds/yellows/sky/foliage).
+vec3 appleSkinToneRefine(vec3 srgbIn, out float skinMaskOut) {
+    skinMaskOut = 0.0;
+    float y  =  0.2126 * srgbIn.r + 0.7152 * srgbIn.g + 0.0722 * srgbIn.b;
+    float cb = -0.114572 * srgbIn.r - 0.385428 * srgbIn.g + 0.500000 * srgbIn.b;
+    float cr =  0.500000 * srgbIn.r - 0.454153 * srgbIn.g - 0.045847 * srgbIn.b;
+    float c = sqrt(cb * cb + cr * cr);
+    if (c < 0.015 || y < 0.06 || y > 0.96 || cr <= 0.0 || cb >= 0.005) {
+        return srgbIn;
+    }
+    float ang = atan(cr, -cb);
+    float target = 0.86393798; // 49.5 deg in radians
+    float diff = ang - target;
+    // Asymmetric envelope catches Android/OnePlus pink-magenta casts (up to ~76 deg) & sickly green (~30 deg)
+    // while isolating saturated reds (~84 deg) and yellows (~13 deg).
+    float sigma = (diff > 0.0) ? 0.34906585 : 0.22689280; // 20 deg / 13 deg
+    float wHue = exp(-0.5 * (diff / sigma) * (diff / sigma));
+    float cMin = 0.018 + 0.015 * y;
+    float wChroma = smoothstep(cMin, cMin + 0.025, c) * (1.0 - smoothstep(0.155, 0.215, c));
+    float wLuma = smoothstep(0.06, 0.14, y) * (1.0 - smoothstep(0.90, 0.97, y));
+    float m = wHue * wChroma * wLuma;
+    skinMaskOut = m;
+    if (m <= 0.001) {
+        return srgbIn;
+    }
+    // Partial pull preserves individual cool/neutral/warm/olive undertones (never stamps orange).
+    float shift = clamp(-diff * 0.55, -0.19198622, 0.17453293) * m; // -11 deg .. +10 deg
+    float angOut = ang + shift;
+    float darkW = 1.0 - smoothstep(0.22, 0.58, y);
+    float lightW = smoothstep(0.66, 0.88, y);
+    float cOut = c * (1.0 + m * (0.10 * darkW - 0.03 * lightW));
+    float yOut = clamp(y + m * 0.014 * darkW, 0.0, 1.0);
+    float cbOut = -cOut * cos(angOut);
+    float crOut =  cOut * sin(angOut);
+    return clamp(vec3(
+        yOut + 1.5748 * crOut,
+        yOut - 0.187324 * cbOut - 0.468124 * crOut,
+        yOut + 1.8556 * cbOut
+    ), 0.0, 1.0);
+}
+
 void main() {
     vec2 sensorUv;
     if (uLtmPass == 1) {
@@ -879,17 +926,21 @@ void main() {
     }
 
     // Calibrated single-pass Apple-style ISP finishing for Quick Share (APPLE):
-    // Black point anchor -> warm neutral WB -> filmic S-curve around pivot + soft highlight shoulder
-    // -> shadow/highlight-gated vibrance with skin-tone protection (0 extra texture fetches).
+    // BT.709 YCbCr multi-tone skin refinement -> anchored black point -> subtle warm WB -> filmic
+    // S-curve + soft highlight shoulder -> shadow/highlight-gated vibrance with accurate skin protection.
     if (uAppleMode == 1 && uScopeMode == 0 && uFalseColour == 0 && uZebraThreshold <= 0.0 && uPeakingLevel == 0) {
         vec3 baseRgb;
         bool isHlg = (uAppleHdrHlg == 1);
+        float skinMask = 0.0;
+        vec3 srgbWb = clamp(srgb * uOesWbDelta, 0.0, 1.0);
         if (isHlg) {
-            vec3 lin2020 = max(REC709_TO_REC2020 * max(linearRec709, vec3(0.0)), vec3(0.0));
+            vec3 skinSrgb = appleSkinToneRefine(srgbWb, skinMask);
+            vec3 linSkin = vec3(decodeRec709(skinSrgb.r), decodeRec709(skinSrgb.g), decodeRec709(skinSrgb.b));
+            vec3 lin2020 = max(REC709_TO_REC2020 * max(linSkin, vec3(0.0)), vec3(0.0));
             vec3 e = clamp(lin2020 * 0.56, 0.0, 1.0);
             baseRgb = vec3(hlgOetfChannel(e.r), hlgOetfChannel(e.g), hlgOetfChannel(e.b));
         } else {
-            baseRgb = clamp(srgb * uOesWbDelta, 0.0, 1.0);
+            baseRgb = srgbWb;
         }
 
         if (!isHlg && uAppleLutSize >= 2) {
@@ -916,13 +967,16 @@ void main() {
             g = mix(g, roll, step(vec3(shStart), g));
         }
         x = clamp(g, 0.0, 1.0);
-        // 4. Shadow/highlight-gated vibrance + skin-tone protection (clean blacks, natural faces)
+        // 4. Multi-tone skin refinement on final SDR display values (Fitzpatrick I-VI)
+        if (!isHlg) {
+            x = appleSkinToneRefine(x, skinMask);
+        }
+        // 5. Shadow/highlight-gated vibrance + accurate skin-tone protection (clean blacks, natural faces)
         vec3 lw = isHlg ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
         float lum = dot(x, lw);
         float shGate = smoothstep(0.12, 0.28, lum);
         float hiGate = 1.0 - smoothstep(0.82, 0.98, lum);
-        float skinRaw = clamp((x.r - min(x.g, x.b) - 0.06) / 0.22, 0.0, 1.0);
-        float skinProt = 1.0 - 0.45 * skinRaw;
+        float skinProt = 1.0 - 0.55 * skinMask;
         float mx = max(x.r, max(x.g, x.b));
         float mn = min(x.r, min(x.g, x.b));
         float curS = (mx - mn) / max(mx, 1e-5);
@@ -1052,6 +1106,7 @@ void main() {
         val uRotationDegLoc = GLES30.glGetUniformLocation(prog, "uRotationDeg")
         val uAspectRotationDegLoc = GLES30.glGetUniformLocation(prog, "uAspectRotationDeg")
         val uOesInvertYLoc = GLES30.glGetUniformLocation(prog, "uOesInvertY")
+        val uMirrorXLoc = GLES30.glGetUniformLocation(prog, "uMirrorX")
         val uViewportAspectLoc = GLES30.glGetUniformLocation(prog, "uViewportAspect")
         val uScopeModeLoc = GLES30.glGetUniformLocation(prog, "uScopeMode")
         val uBlackLevelLoc = GLES30.glGetUniformLocation(prog, "uBlackLevel")
@@ -1582,6 +1637,9 @@ void main() {
         // OOTF transform) so what you see while recording matches the recorded video identically.
         GLES30.glUseProgram(activeProgram)
         bindCommonUniforms(activeUniforms, cfg, effectiveRot, useOes)
+        if (activeUniforms.uMirrorXLoc >= 0) {
+            GLES30.glUniform1i(activeUniforms.uMirrorXLoc, if (cfg.isFrontCamera) 1 else 0)
+        }
         if (activeUniforms.uAppleHlgToSdrPreviewLoc >= 0) {
             GLES30.glUniform1i(activeUniforms.uAppleHlgToSdrPreviewLoc, 0)
         }
@@ -2198,6 +2256,7 @@ void main() {
         GLES30.glUniform1i(u.uRotationDegLoc, uvRotDeg)
         if (u.uAspectRotationDegLoc >= 0) GLES30.glUniform1i(u.uAspectRotationDegLoc, effectiveRot)
         if (u.uOesInvertYLoc >= 0) GLES30.glUniform1i(u.uOesInvertYLoc, oesInvertY)
+        if (u.uMirrorXLoc >= 0) GLES30.glUniform1i(u.uMirrorXLoc, 0)
 
         GLES30.glUniform4f(u.uBlackLevelLoc, frameFloats[0], frameFloats[1], frameFloats[2], frameFloats[3])
         GLES30.glUniform1f(u.uWhiteLevelLoc, frameFloats[4])

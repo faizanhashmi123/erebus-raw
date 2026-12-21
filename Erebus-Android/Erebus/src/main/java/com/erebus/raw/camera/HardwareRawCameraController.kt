@@ -131,7 +131,19 @@ class HardwareRawCameraController(
     private var noiseScratch = DoubleArray(8)
     private val faceNormScratch = FloatArray(16)
     private val faceDetectSupportedCache = HashMap<String, Boolean>()
+    private val autoAfSupportedCache = HashMap<String, Boolean>()
     private val activeArrayRectCache = HashMap<String, Rect>()
+    private var tapAfOneShotActive: Boolean = false
+    private var tapFocusHoldUntilMs: Long = 0L
+    private val resumeContinuousAfRunnable = Runnable {
+        if (tapAfOneShotActive) {
+            tapAfOneShotActive = false
+            tapFocusHoldUntilMs = 0L
+            if (stateMachine.state == CameraSwitchState.STREAMING) {
+                applyRepeatingRequestOnHandler(triggerAfNow = false)
+            }
+        }
+    }
 
     private var activeSessionGeneration: Long = 0L
     private var watchdogGeneration: Long = 0L
@@ -185,6 +197,11 @@ class HardwareRawCameraController(
         cameraHandler.post {
             val prevOrient = controlParams.screenOrientationCode
             controlParams = controls
+            if (!controls.autoFocus || controls.afLocked) {
+                tapAfOneShotActive = false
+                tapFocusHoldUntilMs = 0L
+                cameraHandler.removeCallbacks(resumeContinuousAfRunnable)
+            }
             if (prevOrient != controls.screenOrientationCode) {
                 runCatching {
                     activeNativeCamera?.updateOrientation(
@@ -195,8 +212,45 @@ class HardwareRawCameraController(
             if (stateMachine.state == CameraSwitchState.STREAMING ||
                 (stateMachine.state == CameraSwitchState.CONFIGURING && activeSession != null)
             ) {
-                applyRepeatingRequestOnHandler()
+                applyRepeatingRequestOnHandler(triggerAfNow = false)
             }
+        }
+    }
+
+    /**
+     * Universal Camera2 tap-to-focus sequence: switches repeating request to AF_MODE_AUTO with
+     * the tapped AF/AE regions, cancels any stale AF lock, and fires a one-shot AF_TRIGGER_START
+     * so the lens motor reliably focuses across all Android HALs before resuming continuous AF.
+     */
+    fun triggerTapToFocus(controls: CameraControlParams) {
+        cameraHandler.post {
+            controlParams = controls
+            if (controls.autoFocus && !controls.afLocked) {
+                tapAfOneShotActive = true
+                tapFocusHoldUntilMs = SystemClock.elapsedRealtime() + 6_000L
+                cameraHandler.removeCallbacks(resumeContinuousAfRunnable)
+                cameraHandler.postDelayed(resumeContinuousAfRunnable, 6_000L)
+            } else {
+                tapAfOneShotActive = false
+                tapFocusHoldUntilMs = 0L
+                cameraHandler.removeCallbacks(resumeContinuousAfRunnable)
+            }
+            if (stateMachine.state == CameraSwitchState.STREAMING ||
+                (stateMachine.state == CameraSwitchState.CONFIGURING && activeSession != null)
+            ) {
+                applyRepeatingRequestOnHandler(triggerAfNow = controls.autoFocus && !controls.afLocked)
+            }
+        }
+    }
+
+    private fun supportsAutoAfMode(cameraId: String): Boolean {
+        return autoAfSupportedCache.getOrPut(cameraId) {
+            runCatching {
+                val mgr = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                val modes = mgr?.getCameraCharacteristics(cameraId)
+                    ?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                modes?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
+            }.getOrDefault(false)
         }
     }
 
@@ -606,7 +660,7 @@ class HardwareRawCameraController(
         )
     }
 
-    private fun applyRepeatingRequestOnHandler() {
+    private fun applyRepeatingRequestOnHandler(triggerAfNow: Boolean = false) {
         val dev = activeDevice ?: return
         val sess = activeSession ?: return
         val surf = activeRawSurface ?: return
@@ -707,23 +761,36 @@ class HardwareRawCameraController(
                 builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapMeteringRect))
             }
 
-            if (p.autoFocus && !p.afLocked && camCap.minimumFocusDistanceDiopters > 0f) {
-                builder.set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    if (p.focusForVideo) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                    else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                )
+            val useAutoAf = tapAfOneShotActive &&
+                p.autoFocus && !p.afLocked &&
+                camCap.minimumFocusDistanceDiopters > 0f &&
+                supportsAutoAfMode(statsCamId)
+            val continuousAfMode = if (p.focusForVideo) {
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            } else {
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            }
+            val effectiveAfMode = when {
+                !p.autoFocus || p.afLocked || camCap.minimumFocusDistanceDiopters <= 0f -> CameraMetadata.CONTROL_AF_MODE_OFF
+                useAutoAf -> CameraMetadata.CONTROL_AF_MODE_AUTO
+                else -> continuousAfMode
+            }
+            if (effectiveAfMode != CameraMetadata.CONTROL_AF_MODE_OFF) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, effectiveAfMode)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 if (tapMeteringRect != null && camCap.maxAfRegions > 0) {
                     builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tapMeteringRect))
                 }
             } else if (camCap.minimumFocusDistanceDiopters > 0f) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 builder.set(
                     CaptureRequest.LENS_FOCUS_DISTANCE,
                     p.focusDiopters.coerceIn(0f, camCap.minimumFocusDistanceDiopters)
                 )
             } else {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             }
 
             val oisSupported = camCap.availableOisModes.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
@@ -758,6 +825,19 @@ class HardwareRawCameraController(
                 },
                 cameraHandler
             )
+            if (triggerAfNow && effectiveAfMode != CameraMetadata.CONTROL_AF_MODE_OFF && camCap.maxAfRegions > 0) {
+                runCatching {
+                    // Cancel any previous AF lock before starting a fresh scan (required by Qualcomm/Exynos HALs).
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                    sess.capture(builder.build(), null, cameraHandler)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    sess.capture(builder.build(), null, cameraHandler)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                    ErebusLogger.i(TAG, "Tap-to-focus AF scan started (mode=${if (useAutoAf) "AUTO" else "CONT"} norm=(${p.focusRegionNormX},${p.focusRegionNormY}))")
+                }.onFailure { err ->
+                    ErebusLogger.w(TAG, "Tap-to-focus trigger failed: ${err.message}")
+                }
+            }
         }.onFailure { err ->
             ErebusLogger.e(TAG, "setRepeatingRequest failed: ${err.message}", err)
             handleFailureOnHandler("Camera failed submitting capture request: ${err.message}", deviceAlreadyGone = false)
