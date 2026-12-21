@@ -857,34 +857,57 @@ void main() {
         return;
     }
 
-    // Hardware ISP fast path for Quick Share (APPLE): ISP already did demosaic, denoise, sharpening & AE tone mapping.
-    // Avoid double-running LTM/AgX so shadows stay clean, highlights stay natural, and FPS locks at 30p.
+    // Calibrated single-pass Apple-style ISP finishing for Quick Share (APPLE):
+    // Black point anchor -> warm neutral WB -> filmic S-curve around pivot + soft highlight shoulder
+    // -> shadow/highlight-gated vibrance with skin-tone protection (0 extra texture fetches).
     if (uAppleMode == 1 && uScopeMode == 0 && uFalseColour == 0 && uZebraThreshold <= 0.0 && uPeakingLevel == 0) {
-        vec3 ispOut;
-        if (uAppleHdrHlg == 1) {
-            // ISP linear is already daylight-exposed; avoid lifting shadows up to p5=42.
-            vec3 hlgBase = applyHlgHdr(max(linearRec709 * 0.96, vec3(0.0)));
-            // Restore rich cinema black anchor + gentle HLG chroma so HDR never looks milky/flat.
-            vec3 g = clamp((hlgBase - vec3(0.18)) * 1.24 + vec3(0.18), 0.0, 1.0);
-            float lum = dot(g, vec3(0.2627, 0.6780, 0.0593));
-            float satLift = 1.0 + 0.24 * smoothstep(0.08, 0.24, lum) * (1.0 - smoothstep(0.84, 0.98, lum));
-            ispOut = clamp(vec3(lum) + (g - vec3(lum)) * satLift, 0.0, 1.0);
-            ispOut = applyMemoryColorSculpting(ispOut);
+        vec3 baseRgb;
+        bool isHlg = (uAppleHdrHlg == 1);
+        if (isHlg) {
+            vec3 lin2020 = max(REC709_TO_REC2020 * max(linearRec709, vec3(0.0)), vec3(0.0));
+            vec3 e = clamp(lin2020 * 0.56, 0.0, 1.0);
+            baseRgb = vec3(hlgOetfChannel(e.r), hlgOetfChannel(e.g), hlgOetfChannel(e.b));
         } else {
-            // Gently trim bright ISP exposure (0.94) so sunlit scenes stay balanced without clipping.
-            vec3 sdrIn = clamp(srgb * uOesWbDelta * 0.94, 0.0, 1.0);
-            ispOut = applyMemoryColorSculpting(sdrIn);
-            if (uAppleLutSize >= 2) {
-                float fs = float(uAppleLutSize);
-                vec3 uv = clamp(ispOut, 0.0, 1.0) * ((fs - 1.0) / fs) + vec3(0.5 / fs);
-                ispOut = clamp(texture(uAppleLutTex, uv).rgb, 0.0, 1.0);
-            } else {
-                // Subtle natural finishing on ISP SDR (zero oversaturation/crush).
-                float lum = dot(ispOut, vec3(0.2126, 0.7152, 0.0722));
-                float satLift = 1.0 + 0.06 * smoothstep(0.10, 0.28, lum) * (1.0 - smoothstep(0.85, 0.98, lum));
-                ispOut = clamp(vec3(lum) + (ispOut - vec3(lum)) * satLift, 0.0, 1.0);
-            }
+            baseRgb = clamp(srgb * uOesWbDelta, 0.0, 1.0);
         }
+
+        if (!isHlg && uAppleLutSize >= 2) {
+            float fs = float(uAppleLutSize);
+            vec3 uv = baseRgb * ((fs - 1.0) / fs) + vec3(0.5 / fs);
+            fragColor = vec4(clamp(texture(uAppleLutTex, uv).rgb, 0.0, 1.0), 1.0);
+            return;
+        }
+
+        // 1. Anchored black point (clears milky HLG floor without crushing shadow texture)
+        float bl = isHlg ? 0.035 : 0.012;
+        vec3 x = clamp((baseRgb - vec3(bl)) / (1.0 - bl), 0.0, 1.0);
+        // 2. Subtle warm neutral WB bias (flatters skin & avoids sterile cyan/green cast)
+        x = clamp(x * (isHlg ? vec3(1.015, 1.00, 0.985) : vec3(1.012, 1.00, 0.990)), 0.0, 1.0);
+        // 3. Filmic S-curve around pivot + soft toe + soft tanh highlight shoulder
+        float piv = isHlg ? 0.44 : 0.46;
+        float slope = isHlg ? 1.18 : 1.08;
+        float toeKeep = isHlg ? 0.55 : 0.72;
+        float shStart = isHlg ? 0.80 : 0.84;
+        vec3 g = max((x - vec3(piv)) * slope + vec3(piv), x * toeKeep);
+        if (max(g.r, max(g.g, g.b)) > shStart) {
+            float span = 1.0 - shStart;
+            vec3 roll = vec3(shStart) + vec3(span) * tanh(max(g - vec3(shStart), vec3(0.0)) / span);
+            g = mix(g, roll, step(vec3(shStart), g));
+        }
+        x = clamp(g, 0.0, 1.0);
+        // 4. Shadow/highlight-gated vibrance + skin-tone protection (clean blacks, natural faces)
+        vec3 lw = isHlg ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+        float lum = dot(x, lw);
+        float shGate = smoothstep(0.12, 0.28, lum);
+        float hiGate = 1.0 - smoothstep(0.82, 0.98, lum);
+        float skinRaw = clamp((x.r - min(x.g, x.b) - 0.06) / 0.22, 0.0, 1.0);
+        float skinProt = 1.0 - 0.45 * skinRaw;
+        float mx = max(x.r, max(x.g, x.b));
+        float mn = min(x.r, min(x.g, x.b));
+        float curS = (mx - mn) / max(mx, 1e-5);
+        float satAmt = isHlg ? 0.30 : 0.10;
+        float effSat = 1.0 + satAmt * shGate * hiGate * skinProt * (1.10 - 0.35 * curS);
+        vec3 ispOut = clamp(vec3(lum) + (x - vec3(lum)) * effSat, 0.0, 1.0);
         fragColor = vec4(ispOut, 1.0);
         return;
     }
@@ -1607,7 +1630,7 @@ void main() {
         // Pass 2: Full display screen render with guides/zebras/peaking/false colour/zoom and WYSIWYG crop
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, viewportW, viewportH)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        // Skip glClear on opaque full-screen quad draw to save TBDR memory bandwidth on mobile GPUs.
         GLES30.glUniform1i(activeUniforms.uScopeModeLoc, 0)
         GLES30.glUniform1i(activeUniforms.uBurnCropLoc, burnActiveCrop)
         GLES30.glUniform1f(activeUniforms.uViewportAspectLoc, viewportW.toFloat() / viewportH.toFloat())
@@ -1624,7 +1647,9 @@ void main() {
         if (newFrameArrived) {
             var shouldEncode = true
             val sink = activeEncoderSink
-            if (useOes && sink != null && frameTsNs > 0L) {
+            // Only apply min-gap subsampling when downsampling a higher-rate HFR stream (e.g. 60/120 -> 24/30).
+            // On 1:1 streams (e.g. 30 fps ISP -> 30 fps encode), never drop jittered sensor frames into 66ms gaps.
+            if (useOes && sink != null && frameTsNs > 0L && externalOesHwFps > sink.targetFps + 5.0) {
                 val minGapNs = (0.85 * 1_000_000_000.0 / sink.targetFps.coerceAtLeast(1.0)).toLong()
                 if (lastOesEncoderSrcTsNs != 0L && (frameTsNs - lastOesEncoderSrcTsNs) < minGapNs) {
                     shouldEncode = false

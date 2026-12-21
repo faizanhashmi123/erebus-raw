@@ -310,6 +310,8 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var edgeStartSteps: Int = 0
     private var edgeStartZoom: Float = 1.0f
     private var edgeHintShown: Boolean = false
+    private var lastAppleTapMs: Long = 0L
+    private var pendingSingleTapRunnable: Runnable? = null
     private var lastZoomHapticStep: Int = 10
     private var lastZoomHapticMs: Long = 0L
     private val hideZoomBarRunnable = Runnable {
@@ -1581,13 +1583,37 @@ class CinemaCameraActivity : AppCompatActivity(),
                             uiState.homeSheetKind != HomeSheetKind.NONE || uiState.activeFormatChip != null -> {
                                 closeActiveSheetOrStrip()
                             }
+                            uiState.captureMode == CaptureMode.APPLE -> {
+                                val nowMs = android.os.SystemClock.uptimeMillis()
+                                val pending = pendingSingleTapRunnable
+                                if (pending != null && (nowMs - lastAppleTapMs) <= 260L) {
+                                    // Double tap: toggle hide/show all overlays & info without changing focus.
+                                    mainHandler.removeCallbacks(pending)
+                                    pendingSingleTapRunnable = null
+                                    lastAppleTapMs = 0L
+                                    uiState = uiState.copy(cleanFeedEnabled = !uiState.cleanFeedEnabled)
+                                    soundFx.playTick(v)
+                                    renderState()
+                                } else {
+                                    // Single tap: focus (delayed briefly so a double tap cancels it cleanly).
+                                    pending?.let { mainHandler.removeCallbacks(it) }
+                                    val tapX = event.x
+                                    val tapY = event.y
+                                    val vw = v.width
+                                    val vh = v.height
+                                    lastAppleTapMs = nowMs
+                                    val r = Runnable {
+                                        pendingSingleTapRunnable = null
+                                        if (!isActivityStoppedOrDead()) {
+                                            onViewfinderTap(tapX, tapY, vw, vh)
+                                        }
+                                    }
+                                    pendingSingleTapRunnable = r
+                                    mainHandler.postDelayed(r, 260L)
+                                }
+                            }
                             uiState.cleanFeedEnabled -> {
                                 uiState = uiState.copy(cleanFeedEnabled = false)
-                                soundFx.playTick(v)
-                                renderState()
-                            }
-                            uiState.captureMode == CaptureMode.APPLE -> {
-                                uiState = uiState.copy(cleanFeedEnabled = true)
                                 soundFx.playTick(v)
                                 renderState()
                             }
@@ -2233,6 +2259,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                                 sharedHandler = controller.cameraHandler,
                                 useConstrainedHighSpeed = useConstrainedHighSpeed,
                                 aeTargetFpsRanges = camCap.aeTargetFpsRanges,
+                                useUncookedIsp = uiState.captureMode == CaptureMode.APPLE,
                                 onReady = {
                                     postToMainIfAlive {
                                         if (probeGen != cameraProbeGeneration.get()) return@postToMainIfAlive

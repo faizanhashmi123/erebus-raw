@@ -47,6 +47,7 @@ class HighSpeedLogCameraSession(
     private val sharedHandler: Handler? = null,
     private val useConstrainedHighSpeed: Boolean = true,
     private val aeTargetFpsRanges: List<Pair<Int, Int>> = emptyList(),
+    private val useUncookedIsp: Boolean = false,
     private val onReady: () -> Unit,
     private val onFailed: (String) -> Unit
 ) {
@@ -418,6 +419,19 @@ class HighSpeedLogCameraSession(
                             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                         edgeModes?.contains(CameraMetadata.EDGE_MODE_ZERO_SHUTTER_LAG) == true ->
                             builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_ZERO_SHUTTER_LAG)
+                    }
+                    if (useUncookedIsp) {
+                        // Disable OEM scene/effect filters and keep FAST noise reduction (avoids speckled shadow grain
+                        // from MINIMAL on indoor high-ISO video). Avoid custom sRGB TonemapCurve which caused crushed shadows.
+                        builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CameraMetadata.CONTROL_EFFECT_MODE_OFF)
+                        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CameraMetadata.CONTROL_SCENE_MODE_DISABLED)
+                        val nrModes = chars?.get(android.hardware.camera2.CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+                        when {
+                            nrModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST) == true ->
+                                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                            nrModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true ->
+                                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                        }
                     }
                 }
                 session.setRepeatingRequest(builder.build(), null, h)
