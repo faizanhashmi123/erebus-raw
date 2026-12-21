@@ -223,7 +223,10 @@ namespace motioncam {
         static void applyChromaDenoiseBgr8(cv::Mat& bgr8, const int iso);
         static void finishMergedJpegBgr8(cv::Mat& bgr8, const int iso,
                                          const int lutSize = 0, const float* lutRgbData = nullptr,
-                                         const float* domainMin3 = nullptr, const float* domainMax3 = nullptr);
+                                         const float* domainMin3 = nullptr, const float* domainMax3 = nullptr,
+                                         const int curveMode = 0, const bool monitorAsRec709 = false,
+                                         const float* rec709ToTarget3x3 = nullptr,
+                                         const float* targetToRec7093x3 = nullptr);
         static cv::Mat renderReadyToShareJpegBgr16(const cv::Mat& bayerU16,
                                                     const RawCameraMetadata& cameraMetadata,
                                                     const RawImageMetadata& imageMetadata,

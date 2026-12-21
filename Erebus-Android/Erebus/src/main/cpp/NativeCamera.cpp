@@ -2340,7 +2340,11 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
                         cfg.applyLut ? cfg.lutSize : 0,
                         cfg.applyLut ? cfg.lutRgbData : nullptr,
                         cfg.applyLut ? cfg.domainMin3 : nullptr,
-                        cfg.applyLut ? cfg.domainMax3 : nullptr);
+                        cfg.applyLut ? cfg.domainMax3 : nullptr,
+                        cfg.applyLut ? cfg.curveMode : 0,
+                        cfg.applyLut ? cfg.monitorAsRec709 : false,
+                        cfg.applyLut ? cfg.rec709ToTarget3x3 : nullptr,
+                        cfg.applyLut ? cfg.targetToRec7093x3 : nullptr);
             } else if (!merged.outBayerU16.empty()) {
                 bgr8 = motioncam::ImageProcessor::renderReadyToShareJpegBgr16(
                         merged.outBayerU16,

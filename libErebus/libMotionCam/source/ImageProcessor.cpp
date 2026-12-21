@@ -2867,33 +2867,84 @@ namespace motioncam {
         cv::cvtColor(ycrcb, bgr8, cv::COLOR_YCrCb2BGR);
     }
 
+    static bool isNonIdentity3x3(const float* m) {
+        if (!m) return false;
+        return std::abs(m[0] - 1.0f) > 1e-4f || std::abs(m[1]) > 1e-4f || std::abs(m[2]) > 1e-4f ||
+               std::abs(m[3]) > 1e-4f || std::abs(m[4] - 1.0f) > 1e-4f || std::abs(m[5]) > 1e-4f ||
+               std::abs(m[6]) > 1e-4f || std::abs(m[7]) > 1e-4f || std::abs(m[8] - 1.0f) > 1e-4f;
+    }
+
     void ImageProcessor::finishMergedJpegBgr8(
         cv::Mat& bgr8,
         const int iso,
         const int lutSize,
         const float* lutRgbData,
         const float* domainMin3,
-        const float* domainMax3)
+        const float* domainMax3,
+        const int curveMode,
+        const bool monitorAsRec709,
+        const float* rec709ToTarget3x3,
+        const float* targetToRec7093x3)
     {
         if (bgr8.empty() || bgr8.type() != CV_8UC3) return;
+        const bool hasLut = (lutSize >= 2 && lutRgbData != nullptr);
+        const bool isLogOrGamutLut = hasLut && (curveMode != 0 || monitorAsRec709 || isNonIdentity3x3(rec709ToTarget3x3));
         // Merged/HDR JPEG already has tone mapping — do NOT double tone-map!
-        applyMemoryColorSculptingBgr8(bgr8, 0.55f, 1.03f);
-        if (lutSize >= 2 && lutRgbData != nullptr) {
-            const float dMinDef[3] = { 0.0f, 0.0f, 0.0f };
-            const float dMaxDef[3] = { 1.0f, 1.0f, 1.0f };
-            const float* dMin = domainMin3 ? domainMin3 : dMinDef;
-            const float* dMax = domainMax3 ? domainMax3 : dMaxDef;
+        if (isLogOrGamutLut) {
+            // Log-input / gamut-mapped LUT (e.g. F-Log2C Velvia, DWG film LUTs):
+            // decode display sRGB back to linear Rec.709 and run the exact look chain so the LUT sees its expected curve/gamut.
             const float inv255 = 1.0f / 255.0f;
-            for (int y = 0; y < bgr8.rows; ++y) {
-                uint8_t* p = bgr8.ptr<uint8_t>(y);
-                for (int x = 0; x < bgr8.cols; ++x) {
-                    float r = p[x * 3 + 2] * inv255;
-                    float g = p[x * 3 + 1] * inv255;
-                    float b = p[x * 3 + 0] * inv255;
-                    sampleLut3DTrilinear(r, g, b, lutSize, lutRgbData, dMin, dMax, r, g, b);
-                    p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b) * 255.0f + 0.5f);
-                    p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g) * 255.0f + 0.5f);
-                    p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r) * 255.0f + 0.5f);
+            const int rows = bgr8.rows;
+            const int cols = bgr8.cols;
+            auto lutBand = [&](int yStart, int yEnd) {
+                for (int y = yStart; y < yEnd; ++y) {
+                    uint8_t* p = bgr8.ptr<uint8_t>(y);
+                    for (int x = 0; x < cols; ++x) {
+                        float r = decodeCurveCpp(p[x * 3 + 2] * inv255, 0);
+                        float g = decodeCurveCpp(p[x * 3 + 1] * inv255, 0);
+                        float b = decodeCurveCpp(p[x * 3 + 0] * inv255, 0);
+                        ImageProcessor::applyLookChainLinearRec709(
+                            r, g, b, curveMode, monitorAsRec709,
+                            rec709ToTarget3x3, targetToRec7093x3,
+                            lutSize, lutRgbData, domainMin3, domainMax3,
+                            1.0f, 0.0f);
+                        p[x * 3 + 0] = static_cast<uint8_t>(clamp01(encodeCurveCpp(b, 0)) * 255.0f + 0.5f);
+                        p[x * 3 + 1] = static_cast<uint8_t>(clamp01(encodeCurveCpp(g, 0)) * 255.0f + 0.5f);
+                        p[x * 3 + 2] = static_cast<uint8_t>(clamp01(encodeCurveCpp(r, 0)) * 255.0f + 0.5f);
+                    }
+                }
+            };
+            const int hw = static_cast<int>(std::thread::hardware_concurrency());
+            const int numWorkers = (rows >= 128) ? std::max(1, std::min(8, hw > 0 ? hw : 4)) : 1;
+            if (numWorkers == 1) {
+                lutBand(0, rows);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(static_cast<size_t>(numWorkers));
+                for (int t = 0; t < numWorkers; ++t) {
+                    threads.emplace_back(lutBand, (rows * t) / numWorkers, (rows * (t + 1)) / numWorkers);
+                }
+                for (auto& th : threads) th.join();
+            }
+        } else {
+            applyMemoryColorSculptingBgr8(bgr8, 0.55f, 1.03f);
+            if (hasLut) {
+                const float dMinDef[3] = { 0.0f, 0.0f, 0.0f };
+                const float dMaxDef[3] = { 1.0f, 1.0f, 1.0f };
+                const float* dMin = domainMin3 ? domainMin3 : dMinDef;
+                const float* dMax = domainMax3 ? domainMax3 : dMaxDef;
+                const float inv255 = 1.0f / 255.0f;
+                for (int y = 0; y < bgr8.rows; ++y) {
+                    uint8_t* p = bgr8.ptr<uint8_t>(y);
+                    for (int x = 0; x < bgr8.cols; ++x) {
+                        float r = p[x * 3 + 2] * inv255;
+                        float g = p[x * 3 + 1] * inv255;
+                        float b = p[x * 3 + 0] * inv255;
+                        sampleLut3DTrilinear(r, g, b, lutSize, lutRgbData, dMin, dMax, r, g, b);
+                        p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b) * 255.0f + 0.5f);
+                        p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g) * 255.0f + 0.5f);
+                        p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r) * 255.0f + 0.5f);
+                    }
                 }
             }
         }
@@ -2968,8 +3019,9 @@ namespace motioncam {
         const float maxAs = std::max(rawAs0, std::max(rawAs1, rawAs2));
         const float cap0 = rawAs0 / maxAs, cap1 = rawAs1 / maxAs, cap2 = rawAs2 / maxAs;
 
-        // Step (b): WB + colour matrix + filmic base tone curve (4096-entry LUT)
+        // Step (b): WB + colour matrix + tone curve
         const bool hasLut = (lutSize >= 2 && lutRgbData != nullptr);
+        const bool isLogOrGamutLut = hasLut && (curveMode != 0 || monitorAsRec709 || isNonIdentity3x3(rec709ToTarget3x3));
         const float dMinDef[3] = { 0.0f, 0.0f, 0.0f };
         const float dMaxDef[3] = { 1.0f, 1.0f, 1.0f };
         const float* dMin = domainMin3 ? domainMin3 : dMinDef;
@@ -2989,6 +3041,22 @@ namespace motioncam {
                     float linR = std::max(0.0f, m00 * r + m01 * g + m02 * b);
                     float linG = std::max(0.0f, m10 * r + m11 * g + m12 * b);
                     float linB = std::max(0.0f, m20 * r + m21 * g + m22 * b);
+                    if (isLogOrGamutLut) {
+                        // Log-input / gamut-mapped LUT (e.g. F-Log2C Velvia, DWG film LUTs):
+                        // MUST receive flat linear -> target gamut -> log curve, NOT filmic sRGB.
+                        ImageProcessor::applyLookChainLinearRec709(
+                            linR, linG, linB, curveMode, monitorAsRec709,
+                            rec709ToTarget3x3, targetToRec7093x3,
+                            lutSize, lutRgbData, dMin, dMax,
+                            colorChroma, colorShadow);
+                        const float sr = clamp01(encodeCurveCpp(linR, 0));
+                        const float sg = clamp01(encodeCurveCpp(linG, 0));
+                        const float sb = clamp01(encodeCurveCpp(linB, 0));
+                        dst[x * 3 + 0] = static_cast<uint8_t>(sb * 255.0f + 0.5f);
+                        dst[x * 3 + 1] = static_cast<uint8_t>(sg * 255.0f + 0.5f);
+                        dst[x * 3 + 2] = static_cast<uint8_t>(sr * 255.0f + 0.5f);
+                        continue;
+                    }
                     if (std::abs(colorShadow) > 1e-4f) {
                         const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
                         const float lift = colorShadow * 0.08f * std::exp(-lum * 8.0f);
@@ -3025,21 +3093,23 @@ namespace motioncam {
         // Exact finishing order:
         // (1) Light chroma-only denoise at high ISO
         applyChromaDenoiseBgr8(bgr8, imageMetadata.iso);
-        // (2) Base colour (memory-colour sculpting + subtle sat lift with skin protection)
-        applyMemoryColorSculptingBgr8(bgr8, 1.0f, 1.06f);
-        // (3) Optional filter LUT (applied AFTER base tone + colour, BEFORE sharpen)
-        if (hasLut) {
-            const float inv255 = 1.0f / 255.0f;
-            for (int y = 0; y < cropH; ++y) {
-                uint8_t* p = bgr8.ptr<uint8_t>(y);
-                for (int x = 0; x < cropW; ++x) {
-                    float r = p[x * 3 + 2] * inv255;
-                    float g = p[x * 3 + 1] * inv255;
-                    float b = p[x * 3 + 0] * inv255;
-                    sampleLut3DTrilinear(r, g, b, lutSize, lutRgbData, dMin, dMax, r, g, b);
-                    p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b) * 255.0f + 0.5f);
-                    p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g) * 255.0f + 0.5f);
-                    p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r) * 255.0f + 0.5f);
+        if (!isLogOrGamutLut) {
+            // (2) Base colour (memory-colour sculpting + subtle sat lift with skin protection)
+            applyMemoryColorSculptingBgr8(bgr8, 1.0f, 1.06f);
+            // (3) Optional sRGB-in/sRGB-out filter LUT (applied AFTER base tone + colour, BEFORE sharpen)
+            if (hasLut) {
+                const float inv255 = 1.0f / 255.0f;
+                for (int y = 0; y < cropH; ++y) {
+                    uint8_t* p = bgr8.ptr<uint8_t>(y);
+                    for (int x = 0; x < cropW; ++x) {
+                        float r = p[x * 3 + 2] * inv255;
+                        float g = p[x * 3 + 1] * inv255;
+                        float b = p[x * 3 + 0] * inv255;
+                        sampleLut3DTrilinear(r, g, b, lutSize, lutRgbData, dMin, dMax, r, g, b);
+                        p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b) * 255.0f + 0.5f);
+                        p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g) * 255.0f + 0.5f);
+                        p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r) * 255.0f + 0.5f);
+                    }
                 }
             }
         }
