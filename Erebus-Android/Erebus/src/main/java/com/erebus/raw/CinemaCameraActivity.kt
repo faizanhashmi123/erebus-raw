@@ -1583,6 +1583,12 @@ class CinemaCameraActivity : AppCompatActivity(),
                             }
                             uiState.cleanFeedEnabled -> {
                                 uiState = uiState.copy(cleanFeedEnabled = false)
+                                soundFx.playTick(v)
+                                renderState()
+                            }
+                            uiState.captureMode == CaptureMode.APPLE -> {
+                                uiState = uiState.copy(cleanFeedEnabled = true)
+                                soundFx.playTick(v)
                                 renderState()
                             }
                             else -> onViewfinderTap(event.x, event.y, v.width, v.height)
@@ -1634,8 +1640,37 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         chipResolutionBtn.setOnClickListener { toggleFormatChip(FormatChipKind.RESOLUTION) }
         chipFpsBtn.setOnClickListener { toggleFormatChip(FormatChipKind.FPS) }
-        chipAspectBtn.setOnClickListener { toggleFormatChip(FormatChipKind.ASPECT) }
-        frameTagPill.setOnClickListener { toggleFormatChip(FormatChipKind.ASPECT) }
+        chipAspectBtn.setOnClickListener {
+            if (uiState.captureMode == CaptureMode.APPLE) {
+                soundFx.playTick(chipAspectBtn)
+                val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
+                if (!uiState.appleHdrEnabled) {
+                    if (!encCap.hevc10BitSupported) {
+                        showBanner("HDR HEVC unsupported on this device")
+                    } else {
+                        val hadCustomLook = uiState.appleLookPreset != AppleLookPreset.NATURAL
+                        uiState = uiState.copy(appleHdrEnabled = true, appleLookPreset = AppleLookPreset.NATURAL)
+                        glRenderer?.setAppleCubeLut(null)
+                        if (hadCustomLook) showBanner("HDR uses Standard look")
+                    }
+                } else {
+                    uiState = uiState.copy(appleHdrEnabled = false)
+                }
+                persistMonitoringPrefs()
+                syncCinemaSnapshotToNative(uiState)
+                pushGlMonitoringState()
+                renderState()
+            } else {
+                toggleFormatChip(FormatChipKind.ASPECT)
+            }
+        }
+        frameTagPill.setOnClickListener {
+            if (uiState.captureMode == CaptureMode.APPLE) {
+                showBanner("Quick Share uses fixed 16:9 / 9:16")
+            } else {
+                toggleFormatChip(FormatChipKind.ASPECT)
+            }
+        }
 
         menuBtn.setOnClickListener {
             soundFx.playTick(menuBtn)
@@ -1972,6 +2007,16 @@ class CinemaCameraActivity : AppCompatActivity(),
             }
             val hs = if (roundFps > 30) camCap.bestHighSpeed1080pConfig() else null
             return if (hs != null) hs to true else (HighSpeedVideoConfig(1920, 1080, minOf(30, roundFps), roundFps) to false)
+        }
+        // Quick Share (APPLE): use the hardware ISP stream directly (0 MB/s RAW upload, locked 24/30 fps,
+        // hardware edge-directed demosaic, denoise, sharpening & EIS across all Android phones).
+        if (mode == CaptureMode.APPLE) {
+            val roundFps = kotlin.math.round(fps).toInt().coerceIn(24, 30)
+            return if (uiState.appleVideoResolution == NormalVideoResolution.UHD_4K) {
+                HighSpeedVideoConfig(3840, 2160, roundFps, roundFps) to false
+            } else {
+                HighSpeedVideoConfig(1920, 1080, roundFps, roundFps) to false
+            }
         }
         return null
     }
@@ -2910,9 +2955,13 @@ class CinemaCameraActivity : AppCompatActivity(),
                     NormalVideoResolution.entries.forEach { resOpt ->
                         val sel = uiState.appleVideoResolution == resOpt
                         addStripPill(resOpt.label, sel) {
-                            uiState = uiState.copy(appleVideoResolution = resOpt)
-                            persistMonitoringPrefs()
-                            renderState()
+                            if (uiState.appleVideoResolution != resOpt) {
+                                uiState = uiState.copy(appleVideoResolution = resOpt)
+                                persistMonitoringPrefs()
+                                captureAndHoldBlurredPreview()
+                                renderState()
+                                setupTextureAndOpenCamera()
+                            }
                             populateFormatStrip(FormatChipKind.RESOLUTION)
                         }
                     }
@@ -4152,12 +4201,9 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun buildCameraControlParams(state: CinemaUiState = uiState): CameraControlParams {
         val camCap = currentCameraCapability()
-        val appleHighlightSteps = if (state.captureMode == CaptureMode.APPLE && state.autoExposure) {
-            val step = camCap?.aeCompStep?.takeIf { it > 0f }?.toDouble() ?: (1.0 / 6.0)
-            kotlin.math.round(-0.5 / step).toInt()
-        } else {
-            0
-        }
+        // Let hardware AE meter cleanly at 0 EV in APPLE mode so the sensor collects full photons
+        // (avoids underexposing shadows down to 1/450s in mixed sky/street scenes; HLG/AgX shoulders protect highlights).
+        val appleHighlightSteps = 0
         return CameraControlParams(
             autoExposure = state.autoExposure,
             iso = state.eiIso,
@@ -4785,6 +4831,11 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    private fun appleCropPresetForOrientation(effectiveRotDeg: Int): CropPreset {
+        val rot = ((effectiveRotDeg % 360) + 360) % 360
+        return if (rot == 90 || rot == 270) CropPreset.RATIO_9_16 else CropPreset.RATIO_16_9
+    }
+
     private fun pushGlMonitoringState() {
         val effTint = (uiState.tint + uiState.colorMagenta).coerceIn(-100f, 100f)
         val asShot = ExposureMath.kelvinAndTintToCameraAsShotNeutral(
@@ -4796,8 +4847,14 @@ class CinemaCameraActivity : AppCompatActivity(),
         val effectiveRot = currentEffectiveRotationDeg()
         val dispW = if (effectiveRot == 90 || effectiveRot == 270) uiState.height else uiState.width
         val dispH = if (effectiveRot == 90 || effectiveRot == 270) uiState.width else uiState.height
+        val effCropPreset = if (uiState.captureMode == CaptureMode.APPLE) {
+            appleCropPresetForOrientation(effectiveRot)
+        } else {
+            uiState.cropPreset
+        }
+        val effBurnCrop = if (uiState.captureMode == CaptureMode.APPLE) true else uiState.burnCropIntoExport
         val cropNorm = CropGeometry.computeNormalizedDisplayCrop(
-            dispW, dispH, uiState.cropPreset, uiState.cropPanXNorm, uiState.cropPanYNorm
+            dispW, dispH, effCropPreset, uiState.cropPanXNorm, uiState.cropPanYNorm
         )
         val refAsShot = ExposureMath.kelvinAndTintToCameraAsShotNeutral(5600, 0f, activeColorMatrices())
         val curAsShot = ExposureMath.kelvinAndTintToCameraAsShotNeutral(uiState.wbKelvin, effTint, activeColorMatrices())
@@ -4897,9 +4954,9 @@ class CinemaCameraActivity : AppCompatActivity(),
                 displayRotationDeg = currentDisplayRotationDegrees(),
                 isFakeCamera = uiState.useFakeCamera,
                 isFrontCamera = isFrontCameraActive(),
-                cropPreset = uiState.cropPreset,
+                cropPreset = effCropPreset,
                 cropNormRect = cropNorm,
-                burnCropIntoExport = uiState.burnCropIntoExport,
+                burnCropIntoExport = effBurnCrop,
                 oesManualWbDelta = oesDelta,
                 customRec709ToTarget = effCustomRecToTgt,
                 colorChroma = uiState.colorChroma,
@@ -4908,7 +4965,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                 bakeLutInEncoder = (uiState.activeRecordingMode == CaptureMode.NORMAL || uiState.captureMode == CaptureMode.NORMAL),
                 appleModeEnabled = uiState.captureMode == CaptureMode.APPLE,
                 appleHdrHlg = uiState.captureMode == CaptureMode.APPLE && uiState.appleHdrEnabled,
-                appleExpCompGain = if (uiState.captureMode == CaptureMode.APPLE && uiState.autoExposure) 1.41421356f else 1.0f,
+                appleExpCompGain = if (uiState.captureMode == CaptureMode.APPLE && uiState.autoExposure) 1.30f else 1.0f,
                 appleFaceValid = appleFaceValid,
                 appleFaceRect = appleFaceRect.copyOf(),
                 appleFaceGain = appleFaceGainEma
@@ -4916,7 +4973,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         )
         cinemaOverlayView.updateOverlayState(
             guide = uiState.frameGuide,
-            crop = uiState.cropPreset,
+            crop = effCropPreset,
             cropPanX = uiState.cropPanXNorm,
             cropPanY = uiState.cropPanYNorm,
             safeArea = uiState.safeAreaEnabled,
@@ -4926,7 +4983,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             level = uiState.levelEnabled,
             rollDeg = uiState.levelRollDeg,
             isLevelFlat = uiState.levelFlat,
-            burnCrop = uiState.burnCropIntoExport,
+            burnCrop = effBurnCrop,
             dispWidth = dispW,
             dispHeight = dispH
         )
@@ -5976,8 +6033,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun startAppleVideoSession(forceSdrFallback: Boolean = false) {
-        val cam = nativeCamera
-        if (cam == null) {
+        if (nativeCamera == null && highSpeedSession == null) {
             showBanner("Camera source not ready")
             return
         }
@@ -6005,12 +6061,11 @@ class CinemaCameraActivity : AppCompatActivity(),
         clipsDir.mkdirs()
 
         val effectiveRot = currentEffectiveRotationDeg()
-        val (srcW, srcH, encRotForNamer) = if (uiState.burnCropIntoExport && uiState.cropPreset != CropPreset.FULL) {
-            val (cw, ch) = CropGeometry.computeDisplayedCropDimensions(uiState.width, uiState.height, effectiveRot, uiState.cropPreset)
-            Triple(cw, ch, 0)
-        } else {
-            Triple(uiState.width, uiState.height, effectiveRot)
-        }
+        val appleCrop = appleCropPresetForOrientation(effectiveRot)
+        val (cw, ch) = CropGeometry.computeDisplayedCropDimensions(uiState.width, uiState.height, effectiveRot, appleCrop)
+        val srcW = cw
+        val srcH = ch
+        val encRotForNamer = 0
         val encMaxW = if (useHdr) encCap.hevcMaxWidth.coerceAtLeast(1920) else encCap.h264MaxWidth.coerceAtLeast(1920)
         val encMaxH = if (useHdr) encCap.hevcMaxHeight.coerceAtLeast(1080) else encCap.h264MaxHeight.coerceAtLeast(1080)
         val (encW, encH) = LogVideoNamer.chooseEncodeDimensions(
@@ -6024,9 +6079,9 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         val is4k = uiState.appleVideoResolution == NormalVideoResolution.UHD_4K
         val bitrateMbps = if (useHdr) {
-            if (is4k) 55 else 22
+            if (is4k) 65 else 30
         } else {
-            if (is4k) 40 else 16
+            if (is4k) 50 else 22
         }
         val bpsOverride = LogVideoRecorder.estimateEncodedBytesPerSecond(
             w = encW,
@@ -8040,8 +8095,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
         val recClean = !clean && uiState.isRecording
+        val isAppleSimple = uiState.captureMode == CaptureMode.APPLE
         topBar.visibility = hudVis
-        valueTilesBar.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
+        valueTilesBar.visibility = if (!clean && !uiState.isRecording && !isAppleSimple) View.VISIBLE else View.GONE
         modeSelectorRow.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
         actionStrip.visibility = hudVis
         menuBtn.visibility = if (!clean && !uiState.isRecording) View.VISIBLE else View.GONE
@@ -8086,9 +8142,15 @@ class CinemaCameraActivity : AppCompatActivity(),
         recordingTimecodeGroup.visibility = if (!clean && uiState.isRecording) View.VISIBLE else View.GONE
         chipFpsBtn.visibility = if (uiState.captureMode == CaptureMode.RAW_PHOTO) View.GONE else View.VISIBLE
 
+        val isAppleChipMode = uiState.captureMode == CaptureMode.APPLE
         chipResolutionText.text = uiState.formatResolutionChipLabel()
         chipFpsText.text = uiState.formatFpsChipLabel()
-        chipAspectText.text = uiState.formatAspectChipLabel()
+        chipAspectText.text = if (isAppleChipMode) {
+            if (uiState.appleHdrEnabled) "HDR" else "SDR"
+        } else {
+            uiState.formatAspectChipLabel()
+        }
+        chipAspectIcon.visibility = if (isAppleChipMode) View.GONE else View.VISIBLE
 
         val styleFormatChip = { chip: View, textView: TextView, icon: ImageView, open: Boolean ->
             chip.setBackgroundResource(if (open) R.drawable.bg_erebus_pill_amber else R.drawable.bg_erebus_pill)
@@ -8098,15 +8160,37 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         styleFormatChip(chipResolutionBtn, chipResolutionText, chipResolutionIcon, uiState.activeFormatChip == FormatChipKind.RESOLUTION)
         styleFormatChip(chipFpsBtn, chipFpsText, chipFpsIcon, uiState.activeFormatChip == FormatChipKind.FPS)
-        val aspectHighlighted = uiState.activeFormatChip == FormatChipKind.ASPECT || uiState.cropPreset != CropPreset.FULL
+        val aspectHighlighted = if (isAppleChipMode) {
+            uiState.appleHdrEnabled
+        } else {
+            uiState.activeFormatChip == FormatChipKind.ASPECT || uiState.cropPreset != CropPreset.FULL
+        }
         styleFormatChip(chipAspectBtn, chipAspectText, chipAspectIcon, aspectHighlighted)
+
+        // Make floating landscape HUD slightly more see-through in Quick Share so framing stays readable.
+        topBar.alpha = if (isLand && isAppleChipMode) 0.90f else 1.0f
+        valueTilesBar.alpha = if (isLand && isAppleChipMode) 0.72f else 1.0f
 
         // Format strip visibility & frame tag
         formatStripContainer.visibility = if (!clean && !uiState.isRecording && uiState.activeFormatChip != null) View.VISIBLE else View.GONE
         frameTagPill.text = when {
+            isAppleChipMode -> appleCropPresetForOrientation(currentEffectiveRotationDeg()).label
             uiState.captureMode == CaptureMode.RAW_PHOTO && uiState.cropPreset == CropPreset.FULL -> "4:3"
             uiState.cropPreset == CropPreset.FULL -> "Full"
             else -> uiState.cropPreset.label
+        }
+        (frameTagPill.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val desiredStart = if (!isLand && isAppleChipMode && viewfinderContainer.width > 0 && viewfinderContainer.height > 0) {
+                val boxW = viewfinderContainer.height * 9f / 16f
+                val inset = ((viewfinderContainer.width - boxW) * 0.5f).coerceAtLeast(0f).toInt()
+                inset + (10f * resources.displayMetrics.density).toInt()
+            } else {
+                (12f * resources.displayMetrics.density).toInt()
+            }
+            if (lp.marginStart != desiredStart) {
+                lp.marginStart = desiredStart
+                frameTagPill.layoutParams = lp
+            }
         }
         frameTagPill.visibility = if (!clean && !uiState.isRecording && uiState.activeFormatChip == null) View.VISIBLE else View.GONE
 

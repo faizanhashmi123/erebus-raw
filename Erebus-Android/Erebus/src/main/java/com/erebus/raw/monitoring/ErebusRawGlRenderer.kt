@@ -468,8 +468,11 @@ float hlgOetfChannel(float E) {
 vec3 applyHlgHdr(vec3 linRec709) {
     vec3 lin2020 = max(REC709_TO_REC2020 * max(linRec709, vec3(0.0)), vec3(0.0));
     vec3 x = lin2020 * 0.265;
-    vec3 shoulder = vec3(0.70) + vec3(0.30) * tanh(max(x - vec3(0.70), vec3(0.0)) / 0.30);
-    vec3 e = mix(x, shoulder, step(vec3(0.70), x));
+    vec3 e = x;
+    if (max(x.r, max(x.g, x.b)) > 0.70) {
+        vec3 shoulder = vec3(0.70) + vec3(0.30) * tanh(max(x - vec3(0.70), vec3(0.0)) / 0.30);
+        e = mix(x, shoulder, step(vec3(0.70), x));
+    }
     float y2020 = dot(e, vec3(0.2627, 0.6780, 0.0593));
     float hiDesat = smoothstep(0.55, 0.98, y2020) * 0.65;
     e = mix(e, vec3(y2020), hiDesat);
@@ -528,6 +531,10 @@ vec3 applyMemoryColorSculpting(vec3 displayRgb) {
     float H = hsv.x;
     float S = hsv.y;
     float V = hsv.z;
+    // Fast exact early-out: chromaGate is 0.0 in neutral greys, deep shadows, and clipped highlights.
+    if (S <= 0.05 || V <= 0.06 || V >= 0.98) {
+        return clamp(displayRgb, 0.0, 1.0);
+    }
     float chromaGate = smoothstep(0.05, 0.18, S) *
         smoothstep(0.06, 0.18, V) *
         (1.0 - smoothstep(0.88, 0.98, V));
@@ -544,6 +551,33 @@ vec3 applyMemoryColorSculpting(vec3 displayRgb) {
     return clamp(rgb, 0.0, 1.0);
 }
 
+// Creative "Punchy" display look separated from technical AgX/HLG transforms (0 texture fetches).
+// Tunes black point toe, white point shoulder, and shadow-protected chroma when no custom LUT is active.
+vec3 applyAppleLookPunch(vec3 rgb, bool isHlg) {
+    vec3 base = clamp(rgb, 0.0, 1.0);
+    float pivot = isHlg ? 0.14 : 0.18;
+    float slope = isHlg ? 1.26 : 1.15;
+    float gain = isHlg ? 1.10 : 1.06;
+    float sat = isHlg ? 1.58 : 1.42;
+    vec3 g = (base - vec3(pivot)) * slope + vec3(pivot);
+    // Soft toe floor prevents crushing deep SDR shadow detail into flat black.
+    g = max(g, base * (isHlg ? 0.72 : 0.65));
+    if (max(g.r, max(g.g, g.b)) > 0.78) {
+        vec3 sh = vec3(0.78) + vec3(0.22) * tanh(max(g - vec3(0.78), vec3(0.0)) / 0.22);
+        g = mix(g, sh, step(vec3(0.78), g));
+    }
+    vec3 x = clamp(g * gain, 0.0, 1.0);
+    vec3 lw = isHlg ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722);
+    float lum = dot(x, lw);
+    float shGate = isHlg ? smoothstep(0.10, 0.24, lum) : smoothstep(0.15, 0.30, lum);
+    float hiGate = 1.0 - smoothstep(0.84, 0.98, lum);
+    float mx = max(x.r, max(x.g, x.b));
+    float mn = min(x.r, min(x.g, x.b));
+    float curS = (mx - mn) / max(mx, 1e-5);
+    float effSat = 1.0 + (sat - 1.0) * shGate * hiGate * (1.15 - 0.35 * curS);
+    return clamp(vec3(lum) + (x - vec3(lum)) * effSat, 0.0, 1.0);
+}
+
 vec4 finishMonitoringPass(vec3 linearRec709, float peakGrad, vec2 sensorUv) {
     vec3 adjustedLinear = max(vec3(0.0), linearRec709);
     vec3 graded;
@@ -554,23 +588,42 @@ vec4 finishMonitoringPass(vec3 linearRec709, float peakGrad, vec2 sensorUv) {
         float rawBlur = texture(uLtmBlurTex, clamp(sensorUv, 0.0, 1.0)).r;
         float logBase = (uLtmFloat == 1) ? rawBlur : mix(-14.0, 6.0, rawBlur);
         float logDetail = logY - logBase;
-        float ltmStrength = 0.28;
-        float targetLogBase = mix(logBase, logBase * 0.72 + (-2.47393) * 0.28, ltmStrength);
-        float gain = clamp(exp2((targetLogBase + logDetail) - logY), 0.65, 1.85);
+        // Balanced local tone mapping: gently open shadows without amplifying sensor noise floor.
+        float ltmStrength = 0.42;
+        float targetLogBase = mix(logBase, logBase * 0.62 + (-2.25) * 0.38, ltmStrength);
+        float deltaLog = (targetLogBase + logDetail) - logY;
+        float hiGuard = 1.0 - smoothstep(0.45, 1.25, yLin);
+        float dampedDelta = (deltaLog > 0.0) ? (deltaLog * hiGuard) : deltaLog;
+        float gain = clamp(exp2(dampedDelta), 0.70, 2.25);
         if (uAppleFaceValid == 1) {
             vec2 d = (sensorUv - uAppleFaceRect.xy) / max(uAppleFaceRect.zw, vec2(0.02));
             float wFace = exp(-0.5 * dot(d, d));
-            float hiAtten = 1.0 - smoothstep(0.55, 0.75, yLin);
+            float hiAtten = 1.0 - smoothstep(0.55, 0.78, yLin);
             float faceBoost = mix(1.0, uAppleFaceGain, wFace * hiAtten);
-            gain = min(gain * faceBoost, 2.0);
+            gain = min(gain * faceBoost, 2.40);
         }
         vec3 ltmRgb = adjustedLinear * gain;
+        // Shadow chroma roll-off: eliminates purple/magenta R/B noise floor in dark shadows while keeping midtones rich.
+        float ltmLum = dot(ltmRgb, vec3(0.2126, 0.7152, 0.0722));
+        float shadowDeMag = smoothstep(0.008, 0.065, ltmLum);
+        ltmRgb = mix(vec3(ltmLum), ltmRgb, mix(0.25, 1.0, shadowDeMag));
+        // Subtle SDR Standard midtone lift (AgX compresses midtones by design); leave custom LUTs & HLG anchored.
+        if (uAppleHdrHlg == 0 && uAppleLutSize < 2) {
+            ltmRgb *= 1.22;
+            ltmLum *= 1.22;
+        }
+        // Luma-preserving vividness lift ONLY above shadows (kept off when a custom SDR LUT is active).
+        float midSatTarget = (uAppleHdrHlg == 1) ? 1.12 : ((uAppleLutSize >= 2) ? 1.00 : 1.12);
+        float midSat = mix(1.0, midSatTarget, shadowDeMag);
+        ltmRgb = max(vec3(0.0), vec3(ltmLum) + (ltmRgb - vec3(ltmLum)) * midSat);
         vec3 staged = (uAppleHdrHlg == 1) ? applyHlgHdr(ltmRgb) : applyAgxSdr(ltmRgb);
         graded = applyMemoryColorSculpting(staged);
         if (uAppleHdrHlg == 0 && uAppleLutSize >= 2) {
             float fs = float(uAppleLutSize);
             vec3 uv = clamp(graded, 0.0, 1.0) * ((fs - 1.0) / fs) + vec3(0.5 / fs);
             graded = clamp(texture(uAppleLutTex, uv).rgb, 0.0, 1.0);
+        } else {
+            graded = applyAppleLookPunch(graded, uAppleHdrHlg == 1);
         }
     } else {
         if (abs(uColorShadow) > 0.0001) {
@@ -743,12 +796,22 @@ void main() {
 
     float peakGrad = 0.0;
     if (uPeakingLevel > 0) {
-        int ex = clamp(int(pxCoord.x) & ~1, 2, uImageSize.x - 4);
-        int ey = clamp(int(pxCoord.y) & ~1, 2, uImageSize.y - 4);
-        float cL = dot(sampleQuad(ex - 2, ey), vec3(0.299, 0.587, 0.114));
-        float cR = dot(sampleQuad(ex + 2, ey), vec3(0.299, 0.587, 0.114));
-        float cU = dot(sampleQuad(ex, ey - 2), vec3(0.299, 0.587, 0.114));
-        float cD = dot(sampleQuad(ex, ey + 2), vec3(0.299, 0.587, 0.114));
+        float cL, cR, cU, cD;
+        if (uUseQuadTex == 1) {
+            vec2 stepUv = 2.0 / vec2(uImageSize);
+            const vec3 lumaW = vec3(0.299, 0.587, 0.114);
+            cL = dot(texture(uQuadTex, sensorUv - vec2(stepUv.x, 0.0)).rgb, lumaW);
+            cR = dot(texture(uQuadTex, sensorUv + vec2(stepUv.x, 0.0)).rgb, lumaW);
+            cU = dot(texture(uQuadTex, sensorUv - vec2(0.0, stepUv.y)).rgb, lumaW);
+            cD = dot(texture(uQuadTex, sensorUv + vec2(0.0, stepUv.y)).rgb, lumaW);
+        } else {
+            int ex = clamp(int(pxCoord.x) & ~1, 2, uImageSize.x - 4);
+            int ey = clamp(int(pxCoord.y) & ~1, 2, uImageSize.y - 4);
+            cL = dot(sampleQuad(ex - 2, ey), vec3(0.299, 0.587, 0.114));
+            cR = dot(sampleQuad(ex + 2, ey), vec3(0.299, 0.587, 0.114));
+            cU = dot(sampleQuad(ex, ey - 2), vec3(0.299, 0.587, 0.114));
+            cD = dot(sampleQuad(ex, ey + 2), vec3(0.299, 0.587, 0.114));
+        }
         peakGrad = abs(cR - cL) + abs(cD - cU);
     }
 
@@ -791,6 +854,38 @@ void main() {
         fragColor = (uLtmFloat == 1)
             ? vec4(logY, 0.0, 0.0, 1.0)
             : vec4(clamp((logY + 14.0) / 20.0, 0.0, 1.0), 0.0, 0.0, 1.0);
+        return;
+    }
+
+    // Hardware ISP fast path for Quick Share (APPLE): ISP already did demosaic, denoise, sharpening & AE tone mapping.
+    // Avoid double-running LTM/AgX so shadows stay clean, highlights stay natural, and FPS locks at 30p.
+    if (uAppleMode == 1 && uScopeMode == 0 && uFalseColour == 0 && uZebraThreshold <= 0.0 && uPeakingLevel == 0) {
+        vec3 ispOut;
+        if (uAppleHdrHlg == 1) {
+            // ISP linear is already daylight-exposed; avoid lifting shadows up to p5=42.
+            vec3 hlgBase = applyHlgHdr(max(linearRec709 * 0.96, vec3(0.0)));
+            // Restore rich cinema black anchor + gentle HLG chroma so HDR never looks milky/flat.
+            vec3 g = clamp((hlgBase - vec3(0.18)) * 1.24 + vec3(0.18), 0.0, 1.0);
+            float lum = dot(g, vec3(0.2627, 0.6780, 0.0593));
+            float satLift = 1.0 + 0.24 * smoothstep(0.08, 0.24, lum) * (1.0 - smoothstep(0.84, 0.98, lum));
+            ispOut = clamp(vec3(lum) + (g - vec3(lum)) * satLift, 0.0, 1.0);
+            ispOut = applyMemoryColorSculpting(ispOut);
+        } else {
+            // Gently trim bright ISP exposure (0.94) so sunlit scenes stay balanced without clipping.
+            vec3 sdrIn = clamp(srgb * uOesWbDelta * 0.94, 0.0, 1.0);
+            ispOut = applyMemoryColorSculpting(sdrIn);
+            if (uAppleLutSize >= 2) {
+                float fs = float(uAppleLutSize);
+                vec3 uv = clamp(ispOut, 0.0, 1.0) * ((fs - 1.0) / fs) + vec3(0.5 / fs);
+                ispOut = clamp(texture(uAppleLutTex, uv).rgb, 0.0, 1.0);
+            } else {
+                // Subtle natural finishing on ISP SDR (zero oversaturation/crush).
+                float lum = dot(ispOut, vec3(0.2126, 0.7152, 0.0722));
+                float satLift = 1.0 + 0.06 * smoothstep(0.10, 0.28, lum) * (1.0 - smoothstep(0.85, 0.98, lum));
+                ispOut = clamp(vec3(lum) + (ispOut - vec3(lum)) * satLift, 0.0, 1.0);
+            }
+        }
+        fragColor = vec4(ispOut, 1.0);
         return;
     }
 
@@ -991,6 +1086,7 @@ void main() {
     private var lastEncoderPtsNs: Long = 0L
     private var encodedFrameCounter: Long = 0L
     private var ltmHasValidBlur: Boolean = false
+    private var ltmFrameCounter: Int = 0
     private var quadTexId: Int = 0
     private var quadFboId: Int = 0
     private var quadW: Int = 0
@@ -1206,6 +1302,7 @@ void main() {
         currentAppleLutSize = 0
         haveValidFrame = false
         ltmHasValidBlur = false
+        ltmFrameCounter = 0
         quadTexId = 0
         quadFboId = 0
         quadW = 0
@@ -1335,10 +1432,11 @@ void main() {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         }
 
-        // Stage A (1/16-res 240x135 GPU LTM): only re-run when a new camera frame arrives (or first LTM draw)
-        if (!cfg.appleModeEnabled) {
+        // Stage A (1/16-res 240x135 GPU LTM): only needed for RAW APPLE mode (hardware ISP OES already tone-maps).
+        val wantLtmRefresh = !useOes && cfg.appleModeEnabled && (!ltmHasValidBlur || (newFrameArrived && (activeEncoderSink == null || (ltmFrameCounter++ and 3) == 0)))
+        if (!cfg.appleModeEnabled || useOes) {
             ltmHasValidBlur = false
-        } else if ((newFrameArrived || !ltmHasValidBlur) &&
+        } else if (wantLtmRefresh &&
             ltmLumaFboId != 0 && ltmBlurTempFboId != 0 && ltmBlurFboId != 0 && ltmBlurProgramId != 0
         ) {
             GLES30.glUseProgram(activeProgram)
@@ -1788,7 +1886,7 @@ void main() {
         try {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             GLES30.glViewport(0, 0, sink.width, sink.height)
-            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            // Skip glClear on opaque full-screen quad draw to save TBDR memory bandwidth on mobile GPUs.
 
             GLES30.glUseProgram(encProgram)
             val encodeCfg = cfg.copy(

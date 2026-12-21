@@ -145,12 +145,20 @@ object LogVideoNamer {
         val scaleH = boundH.toDouble() / safeH.toDouble()
         val scale = min(1.0, min(scaleW, scaleH))
 
-        // 16-pixel alignment required by Qualcomm HEVC Main10 hardware encoder
-        val align16: (Double) -> Int = { v ->
-            val rounded = kotlin.math.floor(v / 16.0).toInt() * 16
-            rounded.coerceAtLeast(16)
+        // Preserve exact standard 1080p/4K heights (1080 is mandatory on all Android AVC/HEVC encoders);
+        // keep 16-pixel alignment for arbitrary custom crop dimensions.
+        val alignDim: (Double) -> Int = { v ->
+            val rounded8 = kotlin.math.round(v / 8.0).toInt() * 8
+            if (rounded8 == 1080 || rounded8 == 2160 || rounded8 == 1920 || rounded8 == 3840) {
+                rounded8.coerceAtLeast(16)
+            } else {
+                val r = kotlin.math.floor(v / 16.0).toInt() * 16
+                r.coerceAtLeast(16)
+            }
         }
-        return align16(safeW * scale) to align16(safeH * scale)
+        val outW = alignDim(safeW * scale).coerceAtMost(maxEncW)
+        val outH = alignDim(safeH * scale).coerceAtMost(maxEncH)
+        return outW to outH
     }
 
     fun buildSidecar(

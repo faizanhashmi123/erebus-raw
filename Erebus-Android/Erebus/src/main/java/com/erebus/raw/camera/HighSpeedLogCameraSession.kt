@@ -400,6 +400,26 @@ class HighSpeedLogCameraSession(
                     if (oisEnabled) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
                     else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
                 )
+                runCatching {
+                    val mgr = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    val chars = mgr?.getCameraCharacteristics(cameraId)
+                    val stabModes = chars?.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    val hasEis = stabModes?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                    if (hasEis) {
+                        builder.set(
+                            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                            CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        )
+                    }
+                    // Dial back OEM video oversharpening halos (e.g. Lap var 17k+) while keeping natural ISP detail.
+                    val edgeModes = chars?.get(android.hardware.camera2.CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+                    when {
+                        edgeModes?.contains(CameraMetadata.EDGE_MODE_OFF) == true ->
+                            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                        edgeModes?.contains(CameraMetadata.EDGE_MODE_ZERO_SHUTTER_LAG) == true ->
+                            builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_ZERO_SHUTTER_LAG)
+                    }
+                }
                 session.setRepeatingRequest(builder.build(), null, h)
                 ErebusLogger.i(TAG, "Standard OES video active: ${config.width}x${config.height} range=[${fpsRange.lower},${fpsRange.upper}]")
                 true

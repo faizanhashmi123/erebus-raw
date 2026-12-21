@@ -71,6 +71,29 @@ class LogVideoNamerTest {
     }
 
     @Test
+    fun chooseEncodeDimensionsPreservesExact1080p() {
+        val land = LogVideoNamer.chooseEncodeDimensions(
+            sensorWidth = 1920,
+            sensorHeight = 1080,
+            effectiveRotationDeg = 0,
+            encoderMaxWidth = 3840,
+            encoderMaxHeight = 2160,
+            targetLongEdge = 1920
+        )
+        assertEquals(1920 to 1080, land)
+
+        val port = LogVideoNamer.chooseEncodeDimensions(
+            sensorWidth = 1920,
+            sensorHeight = 1080,
+            effectiveRotationDeg = 90,
+            encoderMaxWidth = 3840,
+            encoderMaxHeight = 2160,
+            targetLongEdge = 1920
+        )
+        assertEquals(1080 to 1920, port)
+    }
+
+    @Test
     fun sidecarJsonRecordsHonestColorClaimAndFallbackReason() {
         val state = CinemaUiState(
             previewCurve = PreviewCurve.ARRI_LOGC3,

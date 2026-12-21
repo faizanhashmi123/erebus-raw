@@ -390,9 +390,15 @@ class LogVideoRecorder {
             else -> "UNSPECIFIED" to "UNSPECIFIED (${curve.compatLabel} via sidecar)"
         }
 
+        val isLegacyOmx10Bit = chosenName?.startsWith("OMX.", ignoreCase = true) == true && bitDepth >= 10
+        if (isLegacyOmx10Bit && fallbackReason == null) {
+            fallbackReason = "Legacy OMX encoder ($chosenName) uses 8-bit RGBA_8888 input surface; output container tagged BT.2020 HLG"
+            ErebusLogger.w(TAG, fallbackReason!!)
+        }
+
         ErebusLogger.i(
             TAG,
-            "LOG VIDEO started ${safeW}x$safeH @ ${fpsInt}fps codec=$chosenMime (${bitDepth}-bit, fallback=$fallbackUsed, audio=$expectAudioTrack)"
+            "LOG VIDEO started ${safeW}x$safeH @ ${fpsInt}fps codec=$chosenMime (${bitDepth}-bit, omx8bitInput=$isLegacyOmx10Bit, fallback=$fallbackUsed, audio=$expectAudioTrack)"
         )
 
         return StartResult(
