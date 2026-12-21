@@ -204,6 +204,7 @@ uniform float uColorShadow;
 uniform sampler2D uLtmBlurTex;
 uniform int uAppleMode;
 uniform int uAppleHdrHlg;
+uniform int uAppleHlgToSdrPreview;
 uniform int uLtmPass;
 uniform int uLtmFloat;
 uniform float uAppleExpComp;
@@ -453,6 +454,26 @@ const mat3 REC709_TO_REC2020 = mat3(
     0.3292830, 0.9195404, 0.0880133,
     0.0433131, 0.0113623, 0.8955953
 );
+
+const mat3 REC2020_TO_REC709 = mat3(
+    1.6604910, -0.1245505, -0.0181507,
+   -0.5876411,  1.1328999, -0.1005789,
+   -0.0728499, -0.0083494,  1.1187296
+);
+
+float hlgInvOetfChannel(float ep) {
+    const float A = 0.17883277;
+    const float B = 0.28466892;
+    const float C = 0.55991073;
+    float c = clamp(ep, 0.0, 1.0);
+    if (c <= 0.5) return (c * c) / 3.0;
+    return (exp((c - C) / A) + B) / 12.0;
+}
+
+float encodeSrgbChannel(float l) {
+    float c = clamp(l, 0.0, 1.0);
+    return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055);
+}
 
 float hlgOetfChannel(float E) {
     const float A = 0.17883277;
@@ -908,6 +929,18 @@ void main() {
         float satAmt = isHlg ? 0.30 : 0.10;
         float effSat = 1.0 + satAmt * shGate * hiGate * skinProt * (1.10 - 0.35 * curS);
         vec3 ispOut = clamp(vec3(lum) + (x - vec3(lum)) * effSat, 0.0, 1.0);
+        // For SDR preview surfaces while recording HDR HLG, convert the EXACT final BT.2020 HLG frame
+        // to display Rec.709 sRGB using ITU-R BT.2100 inverse HLG OETF + OOTF so preview matches playback.
+        if (isHlg && uAppleHlgToSdrPreview == 1) {
+            vec3 eScene = vec3(hlgInvOetfChannel(ispOut.r), hlgInvOetfChannel(ispOut.g), hlgInvOetfChannel(ispOut.b));
+            vec3 lin709 = max(REC2020_TO_REC709 * eScene, vec3(0.0));
+            vec3 dispLin = pow(max(lin709 / 0.56, vec3(0.0)), vec3(1.15));
+            if (max(dispLin.r, max(dispLin.g, dispLin.b)) > 0.90) {
+                vec3 hi = vec3(0.90) + vec3(0.10) * tanh(max(dispLin - vec3(0.90), vec3(0.0)) / 0.10);
+                dispLin = mix(dispLin, hi, step(vec3(0.90), dispLin));
+            }
+            ispOut = vec3(encodeSrgbChannel(dispLin.r), encodeSrgbChannel(dispLin.g), encodeSrgbChannel(dispLin.b));
+        }
         fragColor = vec4(ispOut, 1.0);
         return;
     }
@@ -1045,6 +1078,7 @@ void main() {
         val uLtmBlurTexLoc = GLES30.glGetUniformLocation(prog, "uLtmBlurTex")
         val uAppleModeLoc = GLES30.glGetUniformLocation(prog, "uAppleMode")
         val uAppleHdrHlgLoc = GLES30.glGetUniformLocation(prog, "uAppleHdrHlg")
+        val uAppleHlgToSdrPreviewLoc = GLES30.glGetUniformLocation(prog, "uAppleHlgToSdrPreview")
         val uLtmPassLoc = GLES30.glGetUniformLocation(prog, "uLtmPass")
         val uLtmFloatLoc = GLES30.glGetUniformLocation(prog, "uLtmFloat")
         val uAppleExpCompLoc = GLES30.glGetUniformLocation(prog, "uAppleExpComp")
@@ -1544,14 +1578,13 @@ void main() {
             ltmHasValidBlur = true
         }
 
-        // Screen preview renders SDR AgX when HDR HLG is enabled so SDR displays never look washed out
-        val screenPreviewCfg = if (cfg.appleModeEnabled && cfg.appleHdrHlg) {
-            cfg.copy(appleHdrHlg = false)
-        } else {
-            cfg
-        }
+        // Execute the EXACT same APPLE shader output in preview and encoder (no preview-only HLG->SDR
+        // OOTF transform) so what you see while recording matches the recorded video identically.
         GLES30.glUseProgram(activeProgram)
-        bindCommonUniforms(activeUniforms, screenPreviewCfg, effectiveRot, useOes)
+        bindCommonUniforms(activeUniforms, cfg, effectiveRot, useOes)
+        if (activeUniforms.uAppleHlgToSdrPreviewLoc >= 0) {
+            GLES30.glUniform1i(activeUniforms.uAppleHlgToSdrPreviewLoc, 0)
+        }
         GLES30.glUniform1i(activeUniforms.uLtmPassLoc, 0)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -1975,6 +2008,9 @@ void main() {
                 magnifyEnabled = false
             )
             bindCommonUniforms(encUniforms, encodeCfg, effectiveRot, useOes)
+            if (encUniforms.uAppleHlgToSdrPreviewLoc >= 0) {
+                GLES30.glUniform1i(encUniforms.uAppleHlgToSdrPreviewLoc, 0)
+            }
             GLES30.glUniform1i(encUniforms.uLtmPassLoc, 0)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             if (useOes) {

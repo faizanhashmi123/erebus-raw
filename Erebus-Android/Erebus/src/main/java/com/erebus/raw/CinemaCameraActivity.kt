@@ -1671,8 +1671,13 @@ class CinemaCameraActivity : AppCompatActivity(),
                 soundFx.playTick(chipAspectBtn)
                 val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
                 if (!uiState.appleHdrEnabled) {
-                    if (!encCap.hevc10BitSupported) {
-                        showBanner("HDR HEVC unsupported on this device")
+                    if (!encCap.trueHdr10SurfaceSupported) {
+                        val msg = if (encCap.hevc10BitSupported) {
+                            "8-bit encoder detected — using SDR for accurate color"
+                        } else {
+                            "HDR HEVC unsupported on this device"
+                        }
+                        showBanner(msg)
                     } else {
                         val hadCustomLook = uiState.appleLookPreset != AppleLookPreset.NATURAL
                         uiState = uiState.copy(appleHdrEnabled = true, appleLookPreset = AppleLookPreset.NATURAL)
@@ -1993,6 +1998,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     .apply()
             }
 
+            val canTrueHdr = gate.logVideoEncoder?.trueHdr10SurfaceSupported == true
             uiState = uiState.copy(
                 cameraId = chosenCamId,
                 rawFormatName = selFmt,
@@ -2002,8 +2008,14 @@ class CinemaCameraActivity : AppCompatActivity(),
                 sensorCropOptions = cropOptions,
                 selectedSensorCropId = activeCropOpt?.id ?: "1x",
                 sensorCropFactor = activeCropOpt?.cropFactor ?: 1.0f,
-                lensPills = lensPills
+                lensPills = lensPills,
+                appleHdrEnabled = uiState.appleHdrEnabled && canTrueHdr
             )
+            if (!canTrueHdr) {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_APPLE_HDR, false)
+                    .apply()
+            }
         }
         refreshTelemetrySnapshot(runDiskBenchmark = false)
         setupTextureAndOpenCamera()
@@ -2036,15 +2048,35 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         // Quick Share (APPLE): use the hardware ISP stream directly (0 MB/s RAW upload, locked 24/30 fps,
         // hardware edge-directed demosaic, denoise, sharpening & EIS across all Android phones).
+        // Query actual SurfaceTexture output sizes so selfie/secondary cameras without 4K gracefully use 1080p.
         if (mode == CaptureMode.APPLE) {
             val roundFps = kotlin.math.round(fps).toInt().coerceIn(24, 30)
-            return if (uiState.appleVideoResolution == NormalVideoResolution.UHD_4K) {
-                HighSpeedVideoConfig(3840, 2160, roundFps, roundFps) to false
-            } else {
-                HighSpeedVideoConfig(1920, 1080, roundFps, roundFps) to false
-            }
+            val want4k = uiState.appleVideoResolution == NormalVideoResolution.UHD_4K
+            val (tgtW, tgtH) = resolveSupportedOesVideoSize(camCap.cameraId, want4k)
+            return HighSpeedVideoConfig(tgtW, tgtH, roundFps, roundFps) to false
         }
         return null
+    }
+
+    private val oesSizeSupportCache = HashMap<String, Pair<Boolean, Boolean>>()
+
+    private fun resolveSupportedOesVideoSize(cameraId: String, want4k: Boolean): Pair<Int, Int> {
+        val (has4k, has1080) = oesSizeSupportCache.getOrPut(cameraId) {
+            runCatching {
+                val mgr = getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+                val chars = mgr?.getCameraCharacteristics(cameraId)
+                val map = chars?.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val sizes = map?.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+                val s4k = sizes.any { it.width == 3840 && it.height == 2160 }
+                val s1080 = sizes.any { it.width == 1920 && it.height == 1080 }
+                s4k to s1080
+            }.getOrDefault(false to true)
+        }
+        return when {
+            want4k && has4k -> 3840 to 2160
+            has1080 -> 1920 to 1080
+            else -> 1280 to 720
+        }
     }
 
     private fun shouldUseHighSpeedOes(mode: CaptureMode = uiState.captureMode, fps: Double = uiState.fps): Boolean =
@@ -2601,7 +2633,8 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         val pill = uiState.lensPills.firstOrNull { it.cameraId == targetCamId }
         val friendlyName = pill?.selectedLabel ?: if (camCap.lensFacing == "FRONT") "Front 1x" else "Main 1x"
-        if (!camCap.supportsRawSensor) {
+        val isIspMode = uiState.captureMode == CaptureMode.APPLE || uiState.captureMode == CaptureMode.NORMAL
+        if (!camCap.supportsRawSensor && !isIspMode) {
             showWarningToastCard("$friendlyName has no RAW stream on this phone. Use Main 1x and crop.")
             return
         }
@@ -4351,14 +4384,15 @@ class CinemaCameraActivity : AppCompatActivity(),
         val canAf = !uiState.afLocked && uiState.autoFocus
         val canAe = uiState.autoExposure && !uiState.aeLocked
         if (canAf || canAe) {
+            val (sx, sy) = CameraOrientationMath.viewfinderTapToSensorUv(
+                nx, ny, currentEffectiveRotationDeg(uiState)
+            )
             runCatching {
-                val (sx, sy) = CameraOrientationMath.viewfinderTapToSensorUv(
-                    nx, ny, currentEffectiveRotationDeg(uiState)
-                )
                 val pt = PointF(sx, sy)
                 nativeCamera?.setFocusPoint(pt, pt)
                 nativeCamera?.activateCameraSettings()
             }
+            highSpeedSession?.setFocusAndMeteringPoint(sx, sy, triggerAf = canAf, meterAe = canAe)
             hardwareCameraController?.updateControls(buildCameraControlParams(uiState))
         }
         focusReticleView.visibility = View.VISIBLE

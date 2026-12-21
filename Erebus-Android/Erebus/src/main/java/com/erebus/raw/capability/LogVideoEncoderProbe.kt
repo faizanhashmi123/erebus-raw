@@ -52,6 +52,13 @@ data class LogEncoderCapability(
 ) {
     val logVideoSupported: Boolean get() = proresSupported || dnxhrSupported || hevc10BitSupported || hevc8BitSupported || h264Supported
     val requiresFallbackH264: Boolean get() = !hevc10BitSupported && !hevc8BitSupported && h264Supported
+    /**
+     * True when the device exposes a modern Codec2 (non-legacy OMX) HEVC Main10 encoder
+     * capable of true 10-bit surface input (e.g. Galaxy S23+, Pixel 7+, Xiaomi 13+).
+     * Legacy OMX.* encoders only accept 8-bit RGBA_8888 input surfaces, causing washed-out HLG playback.
+     */
+    val trueHdr10SurfaceSupported: Boolean
+        get() = hevc10BitSupported && hevcCodecName?.startsWith("OMX.", ignoreCase = true) != true
 
     fun isCodecSupported(codecId: String, bitDepth: Int): Boolean = when (codecId) {
         "prores422", "prores422hq" -> proresSupported && bitDepth == 10
