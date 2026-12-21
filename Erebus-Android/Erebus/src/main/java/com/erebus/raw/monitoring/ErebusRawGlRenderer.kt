@@ -958,6 +958,35 @@ void main() {
     private var encoderEglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderEglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var encoderEglContextPrewarmed = false
+    private var prewarmedEncoderCtx10: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var prewarmedPbufferSurf: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var prewarmedDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private val prewarmEncoderPending = AtomicBoolean(false)
+    private val releasePrewarmPending = AtomicBoolean(false)
+    @Volatile private var prewarmWant10Bit = false
+    @Volatile private var firstEncoderDrawMarked = false
+    @Volatile private var firstSensorFrameMarked = false
+    @Volatile private var adpfSession: Any? = null
+    @Volatile private var adpfTargetNs: Long = 33_333_333L
+
+    fun requestPrewarmEncoderGl(want10Bit: Boolean) {
+        if (!com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled) {
+            requestReleasePrewarmedEncoderGl()
+            return
+        }
+        prewarmWant10Bit = want10Bit
+        prewarmEncoderPending.set(true)
+    }
+
+    fun requestReleasePrewarmedEncoderGl() {
+        releasePrewarmPending.set(true)
+    }
+
+    fun attachAdpfSession(session: Any?, targetPeriodNs: Long) {
+        adpfSession = session
+        adpfTargetNs = targetPeriodNs.coerceAtLeast(8_000_000L)
+    }
     private var firstEncoderSensorTsNs: Long = 0L
     private var lastEncoderPtsNs: Long = 0L
     private var encodedFrameCounter: Long = 0L
@@ -1257,6 +1286,12 @@ void main() {
         if (encoderDirty.getAndSet(false)) {
             syncEncoderEglSurface(pendingEncoderSinkRef.get())
         }
+        if (releasePrewarmPending.getAndSet(false)) {
+            releasePrewarmedEncoderGlOnGlThread()
+        }
+        if (prewarmEncoderPending.getAndSet(false)) {
+            prewarmEncoderGlOnGlThread(prewarmWant10Bit)
+        }
 
         if (!haveValidFrame) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -1454,12 +1489,28 @@ void main() {
             }
         }
 
+        val drawCpuNs = (System.nanoTime() - drawStartNs).coerceAtLeast(0L)
+        com.erebus.raw.logging.CaptureTrace.countDraw(drawCpuNs)
+        if (newFrameArrived) {
+            com.erebus.raw.logging.CaptureTrace.countSensorFrame()
+            if (activeEncoderSink != null && !firstSensorFrameMarked) {
+                firstSensorFrameMarked = true
+                com.erebus.raw.logging.CaptureTrace.mark("camera.firstSensorFrameAfterTap")
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val s = adpfSession
+            if (s is android.os.PerformanceHintManager.Session && com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled) {
+                runCatching { s.reportActualWorkDuration(drawCpuNs.coerceAtLeast(100_000L)) }
+            }
+        }
+
         if (cfg.appleModeEnabled || activeEncoderSink != null) {
             val nowNs = System.nanoTime()
             if (perfWindowStartNs == 0L) perfWindowStartNs = nowNs
             perfDrawCount++
             if (newFrameArrived) perfNewFrameCount++
-            perfDrawCpuNsSum += (nowNs - drawStartNs).coerceAtLeast(0L)
+            perfDrawCpuNsSum += drawCpuNs
             val elapsedNs = nowNs - perfWindowStartNs
             if (elapsedNs >= 2_000_000_000L) {
                 val sec = elapsedNs / 1e9
@@ -1546,15 +1597,79 @@ void main() {
         return null
     }
 
+    private fun prewarmEncoderGlOnGlThread(want10Bit: Boolean) {
+        if (!com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled) return
+        if (prewarmedEncoderCtx10 !== EGL14.EGL_NO_CONTEXT && prewarmedPbufferSurf !== EGL14.EGL_NO_SURFACE) return
+        val display = EGL14.eglGetCurrentDisplay()
+        val mainCtx = EGL14.eglGetCurrentContext()
+        if (display == EGL14.EGL_NO_DISPLAY || mainCtx == EGL14.EGL_NO_CONTEXT) return
+        val cfg = if (want10Bit) choose10BitEgl14Config(display) else queryCurrentEgl14Config(display, mainCtx)
+        if (cfg == null) return
+        val origDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val origRead = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+        val ctx = EGL14.eglCreateContext(display, cfg, mainCtx, ctxAttribs, 0) ?: return
+        if (ctx === EGL14.EGL_NO_CONTEXT) return
+        val pbAttrs = intArrayOf(EGL14.EGL_WIDTH, 16, EGL14.EGL_HEIGHT, 16, EGL14.EGL_NONE)
+        val pb = EGL14.eglCreatePbufferSurface(display, cfg, pbAttrs, 0)
+        if (pb == null || pb == EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroyContext(display, ctx)
+            return
+        }
+        try {
+            if (EGL14.eglMakeCurrent(display, pb, pb, ctx) && programId != 0) {
+                GLES30.glViewport(0, 0, 16, 16)
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                GLES30.glUseProgram(programId)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVboId)
+                GLES30.glEnableVertexAttribArray(0)
+                GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+                GLES30.glEnableVertexAttribArray(1)
+                GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                GLES30.glDisableVertexAttribArray(0)
+                GLES30.glDisableVertexAttribArray(1)
+                GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+                GLES30.glFinish()
+            }
+            prewarmedDisplay = display
+            prewarmedEncoderCtx10 = ctx
+            prewarmedPbufferSurf = pb
+            ErebusLogger.i(TAG, "Pre-warmed encoder EGL context + dummy draw (10bit=$want10Bit)")
+        } catch (t: Throwable) {
+            ErebusLogger.w(TAG, "Encoder GL prewarm failed: ${t.message}")
+            runCatching { EGL14.eglDestroySurface(display, pb) }
+            runCatching { EGL14.eglDestroyContext(display, ctx) }
+        } finally {
+            EGL14.eglMakeCurrent(display, origDraw, origRead, mainCtx)
+        }
+    }
+
+    private fun releasePrewarmedEncoderGlOnGlThread() {
+        val d = prewarmedDisplay
+        if (prewarmedPbufferSurf !== EGL14.EGL_NO_SURFACE && d != EGL14.EGL_NO_DISPLAY) {
+            runCatching { EGL14.eglDestroySurface(d, prewarmedPbufferSurf) }
+        }
+        if (prewarmedEncoderCtx10 !== EGL14.EGL_NO_CONTEXT && d != EGL14.EGL_NO_DISPLAY &&
+            prewarmedEncoderCtx10 !== encoderEglContext
+        ) {
+            runCatching { EGL14.eglDestroyContext(d, prewarmedEncoderCtx10) }
+        }
+        prewarmedPbufferSurf = EGL14.EGL_NO_SURFACE
+        prewarmedEncoderCtx10 = EGL14.EGL_NO_CONTEXT
+        prewarmedDisplay = EGL14.EGL_NO_DISPLAY
+    }
+
     private fun destroyEncoderEglSurface() {
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE && encoderEglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglDestroySurface(encoderEglDisplay, encoderEglSurface)
         }
-        if (encoderEglContext !== EGL14.EGL_NO_CONTEXT && encoderEglDisplay != EGL14.EGL_NO_DISPLAY) {
+        if (!encoderEglContextPrewarmed && encoderEglContext !== EGL14.EGL_NO_CONTEXT && encoderEglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglDestroyContext(encoderEglDisplay, encoderEglContext)
         }
         encoderEglSurface = EGL14.EGL_NO_SURFACE
         encoderEglContext = EGL14.EGL_NO_CONTEXT
+        encoderEglContextPrewarmed = false
         encoderEglDisplay = EGL14.EGL_NO_DISPLAY
         firstEncoderSensorTsNs = 0L
         lastEncoderPtsNs = 0L
@@ -1577,11 +1692,12 @@ void main() {
         var chosenBitDepth = 8
         var cfg: Egl14Config? = null
         var sharedCtx10 = EGL14.EGL_NO_CONTEXT
-        // Legacy Qualcomm OMX HEVC encoders (e.g. OMX.qcom.video.encoder.hevc on Snapdragon 870)
-        // reject HAL_PIXEL_FORMAT_RGBA_1010102 (0x2B) with "Color format is not recoganized" / ETBProxy failure.
-        // Feed RGBA_8888 into the Main10 HLG encoder on OMX.qcom.* so recording actually outputs frames.
-        val isLegacyOmxQcom = sink.codecName?.startsWith("OMX.qcom.", ignoreCase = true) == true
-        if (sink.bitDepth >= 10 && !isLegacyOmxQcom) {
+        // Legacy Android OMX.* video encoders (across Qualcomm, Exynos, MediaTek, etc.) commonly
+        // reject HAL_PIXEL_FORMAT_RGBA_1010102 (0x2B) with "Color format is not recognized" / ETBProxy failure.
+        // Feed RGBA_8888 into the Main10 encoder on legacy OMX.* while keeping true 10-bit EGLSurface on Codec2 (c2.*).
+        val isLegacyOmx = sink.codecName?.startsWith("OMX.", ignoreCase = true) == true
+        var reusedPrewarm = false
+        if (sink.bitDepth >= 10 && !isLegacyOmx) {
             val cfg10 = choose10BitEgl14Config(display)
             if (cfg10 == null) {
                 val msg = "No 10-bit EGLConfig available for HDR encoder surface"
@@ -1590,8 +1706,16 @@ void main() {
                 sink.onSurfaceSetupFailed?.invoke(msg)
                 return
             }
-            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
-            val createdCtx = EGL14.eglCreateContext(display, cfg10, ctx, ctxAttribs, 0)
+            val createdCtx = if (com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled &&
+                prewarmedEncoderCtx10 !== EGL14.EGL_NO_CONTEXT &&
+                prewarmedDisplay == display
+            ) {
+                reusedPrewarm = true
+                prewarmedEncoderCtx10
+            } else {
+                val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+                EGL14.eglCreateContext(display, cfg10, ctx, ctxAttribs, 0)
+            }
             if (createdCtx == null || createdCtx === EGL14.EGL_NO_CONTEXT) {
                 val msg = "10-bit EGLContext creation failed err=0x${Integer.toHexString(EGL14.eglGetError())}"
                 ErebusLogger.e(TAG, msg)
@@ -1625,10 +1749,21 @@ void main() {
         encoderEglDisplay = display
         encoderEglSurface = eglSurf
         encoderEglContext = sharedCtx10
+        encoderEglContextPrewarmed = reusedPrewarm
         firstEncoderSensorTsNs = 0L
         lastEncoderPtsNs = 0L
         encodedFrameCounter = 0L
-        ErebusLogger.i(TAG, "Encoder EGLSurface ready (${sink.width}x${sink.height} reqBits=${sink.bitDepth} eglBits=$chosenBitDepth codec=${sink.codecName ?: "unknown"})")
+        firstEncoderDrawMarked = false
+        firstSensorFrameMarked = false
+        perfWindowStartNs = 0L
+        perfDrawCount = 0L
+        perfNewFrameCount = 0L
+        perfEncodedCount = 0L
+        perfDrawCpuNsSum = 0L
+        perfEncRenderSwapNsSum = 0L
+        com.erebus.raw.logging.CaptureTrace.resetCounters()
+        com.erebus.raw.logging.CaptureTrace.mark("egl.surfaceReady")
+        ErebusLogger.i(TAG, "Encoder EGLSurface ready (${sink.width}x${sink.height} reqBits=${sink.bitDepth} eglBits=$chosenBitDepth prewarmed=$reusedPrewarm codec=${sink.codecName ?: "unknown"})")
     }
 
     private fun renderActiveEncoderFrameIfReady(cfg: GlMonitoringConfig, effectiveRot: Int, sensorTsNs: Long, useOes: Boolean) {
@@ -1713,7 +1848,13 @@ void main() {
 
             encodedFrameCounter += 1L
             perfEncodedCount += 1L
-            perfEncRenderSwapNsSum += (System.nanoTime() - tEncStartNs).coerceAtLeast(0L)
+            val encSwapNs = (System.nanoTime() - tEncStartNs).coerceAtLeast(0L)
+            perfEncRenderSwapNsSum += encSwapNs
+            if (!firstEncoderDrawMarked) {
+                firstEncoderDrawMarked = true
+                com.erebus.raw.logging.CaptureTrace.mark("gl.firstEncoderDraw")
+            }
+            com.erebus.raw.logging.CaptureTrace.countEncodedFrame(encSwapNs)
             sink.onFrameEncoded(encodedFrameCounter)
         } finally {
             EGL14.eglMakeCurrent(display, origDraw, origRead, origCtx)

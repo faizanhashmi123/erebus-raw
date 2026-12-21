@@ -550,7 +550,10 @@ data class CinemaUiState(
     val zoomRatio: Float = 1.0f,
     val exposureCompSteps: Int = 0,
     val audioLevelNorm: Float = 0f,
-    val flashMode: FlashMode = FlashMode.OFF
+    val flashMode: FlashMode = FlashMode.OFF,
+    val captureReportEnabled: Boolean = true,
+    val warmupFixesEnabled: Boolean = true,
+    val photoJpegLookId: String = "natural"
 ) {
     fun effectiveBurstOutputFormat(hdrBracket: Boolean): PhotoOutputFormat =
         if (hdrBracket && photoOutputFormat == PhotoOutputFormat.RAW) {
@@ -1223,8 +1226,23 @@ data class CinemaUiState(
                     value = "OPEN"
                 ),
                 MenuRowItem(
+                    id = "sys_capture_report",
+                    label = "Capture report",
+                    value = if (captureReportEnabled) "ON" else "OFF"
+                ),
+                MenuRowItem(
+                    id = "sys_warmup_fixes",
+                    label = "Warm-up fixes",
+                    value = if (warmupFixesEnabled) "ON" else "OFF"
+                ),
+                MenuRowItem(
                     id = "sys_export_logs",
                     label = "Export Rotating Logs",
+                    value = "EXPORT"
+                ),
+                MenuRowItem(
+                    id = "sys_export_capture_report",
+                    label = "Export capture report",
                     value = "EXPORT"
                 ),
                 MenuRowItem(

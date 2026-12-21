@@ -20,6 +20,9 @@ object CapabilityCache {
     @Volatile
     var report: DeviceCapabilityReport? = null
 
+    @Volatile
+    private var lastProbeElapsedMs: Long = 0L
+
     private val prewarmStarted = AtomicBoolean(false)
     @Volatile
     private var inFlightLatch: CountDownLatch? = null
@@ -37,6 +40,7 @@ object CapabilityCache {
                 StartupTrace.mark("probe.prewarm.start")
                 val r = CameraCapabilityProbe.probe(appCtx, null)
                 report = r
+                lastProbeElapsedMs = android.os.SystemClock.elapsedRealtime()
                 StartupTrace.mark("probe.prewarm.end")
             } catch (t: Throwable) {
                 ErebusLogger.w("CapabilityCache", "Prewarm probe failed: ${t.message}")
@@ -67,11 +71,15 @@ object CapabilityCache {
     }
 
     fun refreshAsync(context: Context, safUri: Uri? = null, onUpdated: (DeviceCapabilityReport) -> Unit) {
+        if (report != null && (android.os.SystemClock.elapsedRealtime() - lastProbeElapsedMs) < 15_000L) {
+            return
+        }
         val appCtx = context.applicationContext
         Thread({
             runCatching {
                 val fresh = CameraCapabilityProbe.probe(appCtx, safUri)
                 report = fresh
+                lastProbeElapsedMs = android.os.SystemClock.elapsedRealtime()
                 onUpdated(fresh)
             }.onFailure {
                 ErebusLogger.w("CapabilityCache", "Background probe refresh failed: ${it.message}")

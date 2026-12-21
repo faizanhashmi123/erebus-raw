@@ -216,6 +216,29 @@ namespace motioncam {
                                                      const float colorChroma = 1.0f,
                                                      const float colorShadow = 0.0f);
 
+        // Ready-to-share JPEG finishing helpers (DNG bytes are NEVER touched by these).
+        static float evalFilmicBaseToneSrgb(const float linearIn);
+        static void applyMemoryColorSculptingBgr8(cv::Mat& bgr8, const float strength = 1.0f, const float satLift = 1.06f);
+        static void applyLumaUnsharpMaskBgr8(cv::Mat& bgr8, const int iso, const float baseAmount = 0.50f);
+        static void applyChromaDenoiseBgr8(cv::Mat& bgr8, const int iso);
+        static void finishMergedJpegBgr8(cv::Mat& bgr8, const int iso,
+                                         const int lutSize = 0, const float* lutRgbData = nullptr,
+                                         const float* domainMin3 = nullptr, const float* domainMax3 = nullptr);
+        static cv::Mat renderReadyToShareJpegBgr16(const cv::Mat& bayerU16,
+                                                    const RawCameraMetadata& cameraMetadata,
+                                                    const RawImageMetadata& imageMetadata,
+                                                    const ScreenOrientation orientation,
+                                                    const int curveMode,
+                                                    const bool monitorAsRec709,
+                                                    const float* rec709ToTarget3x3,
+                                                    const float* targetToRec7093x3,
+                                                    const int lutSize,
+                                                    const float* lutRgbData,
+                                                    const float* domainMin3,
+                                                    const float* domainMax3,
+                                                    const float colorChroma = 1.0f,
+                                                    const float colorShadow = 0.0f);
+
         static cv::Mat renderFilteredPreviewBgrFromBayer16(const cv::Mat& bayerU16,
                                                             const RawCameraMetadata& cameraMetadata,
                                                             const RawImageMetadata& imageMetadata,

@@ -220,6 +220,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         private const val KEY_PHOTO_FILTER_ID = "photo_filter_id"
         private const val KEY_MON_LEVEL = "mon_level"
         private const val KEY_UI_SOUNDS = "ui_sounds_enabled"
+        private const val KEY_CAPTURE_REPORT = "capture_report_enabled"
+        private const val KEY_WARMUP_FIXES = "warmup_fixes_enabled"
+        private const val KEY_JPEG_LOOK = "photo_jpeg_look_id"
         private const val KEY_WB_AUTO = "wb_auto_global"
         private const val KEY_WB_KELVIN = "wb_kelvin_global"
         private const val KEY_WB_TINT = "wb_tint_global"
@@ -601,6 +604,25 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    private val exportCaptureReportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            runInBackground {
+                val count = runCatching {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        com.erebus.raw.logging.CaptureTrace.exportRecentZip(out, maxFiles = 5)
+                    } ?: 0
+                }.getOrDefault(0)
+                postToMainIfAlive {
+                    showBanner(
+                        if (count > 0) "Exported $count capture report(s)" else "No capture reports yet"
+                    )
+                }
+            }
+        }
+    }
+
     private val customLutPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -786,6 +808,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         refreshCrashNoticeBanner()
         refreshLastClipThumbnail()
         startCapabilityProbeAndCamera()
+        applyWarmupFixesState()
         mainHandler.removeCallbacks(telemetryTicker)
         mainHandler.post(telemetryTicker)
     }
@@ -799,6 +822,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         if (uiState.isRecording) {
             stopRecordingSession(reason = "Activity paused")
         }
+        releaseWarmupResources()
         glSurfaceView?.onPause()
         unregisterBurstGyroSensor()
         teardownCamera()
@@ -895,6 +919,13 @@ class CinemaCameraActivity : AppCompatActivity(),
         val savedCropPreset = CropPreset.fromStorageName(prefs.getString(KEY_CROP_PRESET, CropPreset.FULL.name))
         val savedBurnCrop = prefs.getBoolean(KEY_CROP_BURN, true)
         val uiSounds = prefs.getBoolean(KEY_UI_SOUNDS, true)
+        val savedCaptureReport = prefs.getBoolean(KEY_CAPTURE_REPORT, true)
+        val savedWarmupFixes = prefs.getBoolean(KEY_WARMUP_FIXES, true)
+        val savedJpegLookId = prefs.getString(KEY_JPEG_LOOK, null)
+            ?: if (savedFilterEnabled) "film" else "natural"
+        com.erebus.raw.logging.CaptureTrace.init(this)
+        com.erebus.raw.logging.CaptureTrace.enabled = savedCaptureReport
+        com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled = savedWarmupFixes
         val savedAutoWb = prefs.getBoolean(KEY_WB_AUTO, true)
         val savedKelvin = prefs.getInt(KEY_WB_KELVIN, 5600).coerceIn(2500, 10000)
         val savedTint = prefs.getFloat(KEY_WB_TINT, 0f).coerceIn(-50f, 50f)
@@ -958,6 +989,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             lutEnabled = prefs.getBoolean(KEY_MON_LUT, false),
             previewCurve = savedCurve,
             uiSoundsEnabled = uiSounds,
+            captureReportEnabled = savedCaptureReport,
+            warmupFixesEnabled = savedWarmupFixes,
+            photoJpegLookId = savedJpegLookId,
             cameraStarting = true
         )
         restorePerModeSettings(capMode)
@@ -1062,6 +1096,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             .putString(KEY_CROP_PRESET, uiState.cropPreset.name)
             .putBoolean(KEY_CROP_BURN, uiState.burnCropIntoExport)
             .putBoolean(KEY_UI_SOUNDS, uiState.uiSoundsEnabled)
+            .putBoolean(KEY_CAPTURE_REPORT, uiState.captureReportEnabled)
+            .putBoolean(KEY_WARMUP_FIXES, uiState.warmupFixesEnabled)
+            .putString(KEY_JPEG_LOOK, uiState.photoJpegLookId)
             .apply()
         syncLevelSensorRegistration()
     }
@@ -2697,7 +2734,25 @@ class CinemaCameraActivity : AppCompatActivity(),
                                 populateFormatStrip(FormatChipKind.RESOLUTION)
                             }
                         }
-                        formatStripCaptionText.text = "${uiState.formatSensorResolutionText()} · ${uiState.photoOutputFormat.label}"
+                        if (uiState.photoOutputFormat.savesJpeg) {
+                            val jpegLookEntries = AppleLookPreset.entries.filter { p ->
+                                p.lutAsset == null || hasAsset(p.lutAsset)
+                            }
+                            jpegLookEntries.forEach { preset ->
+                                addPillTo(formatStripFramesRow, preset.label, uiState.photoJpegLookId == preset.id) {
+                                    uiState = uiState.copy(photoJpegLookId = preset.id)
+                                    persistMonitoringPrefs()
+                                    renderState()
+                                    populateFormatStrip(FormatChipKind.RESOLUTION)
+                                }
+                            }
+                        }
+                        formatStripCaptionText.text = if (uiState.photoOutputFormat.savesJpeg) {
+                            val lookLbl = AppleLookPreset.fromId(uiState.photoJpegLookId).label
+                            "${uiState.formatSensorResolutionText()} · ${uiState.photoOutputFormat.label} · JPEG look: $lookLbl"
+                        } else {
+                            "${uiState.formatSensorResolutionText()} · ${uiState.photoOutputFormat.label}"
+                        }
                     } else {
                         formatStripSubContainer.visibility = View.VISIBLE
                         formatStripSizeScroll.visibility = View.VISIBLE
@@ -5431,7 +5486,21 @@ class CinemaCameraActivity : AppCompatActivity(),
             }
             "sys_gyro" -> uiState = uiState.copy(recordGyroGcsv = !uiState.recordGyroGcsv)
             "sys_clips" -> startActivity(Intent(this, ConvertVideoActivity::class.java))
+            "sys_capture_report" -> {
+                val next = !uiState.captureReportEnabled
+                com.erebus.raw.logging.CaptureTrace.enabled = next
+                uiState = uiState.copy(captureReportEnabled = next)
+                persistMonitoringPrefs()
+            }
+            "sys_warmup_fixes" -> {
+                val next = !uiState.warmupFixesEnabled
+                com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled = next
+                uiState = uiState.copy(warmupFixesEnabled = next)
+                persistMonitoringPrefs()
+                applyWarmupFixesState()
+            }
             "sys_export_logs" -> safeLaunch(exportLogsLauncher, "erebus_logs.txt", "Export logs")
+            "sys_export_capture_report" -> safeLaunch(exportCaptureReportLauncher, "erebus_capture_reports.zip", "Export capture report")
             "sys_diagnostics" -> startActivity(Intent(this, DiagnosticsActivity::class.java))
             "sys_about" -> startActivity(Intent(this, AboutErebusActivity::class.java))
         }
@@ -5668,6 +5737,15 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
         currentClipName = clipPrefix
+        beginVideoCaptureTrace(
+            clipId = clipPrefix,
+            resolution = "${encW}x${encH}",
+            codecInfo = "h264 (8-bit)",
+            hdrEnabled = false,
+            filterOrLutId = if (uiState.normalFilterEnabled) uiState.selectedNormalFilterId else "standard",
+            storageTarget = if (safTreeUri != null) "SAF" else "local"
+        )
+        com.erebus.raw.logging.CaptureTrace.mark("preRecordCheck.done")
 
         var pendingPfd: ParcelFileDescriptor? = null
         var safDoc: DocumentFile? = null
@@ -5758,40 +5836,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState.lutEnabled && uiState.lutName != "OFF" -> uiState.lutName
             else -> "Standard"
         }
-        val sidecar = LogVideoNamer.buildSidecar(
-            clipStem = stem,
-            videoFilename = videoFilename,
-            state = uiState.copy(previewCurve = PreviewCurve.REC709),
-            codecMime = startResult.codecMime,
-            codecName = startResult.codecName,
-            bitDepth = 8,
-            fallbackUsed = startResult.fallbackUsed,
-            fallbackReason = startResult.fallbackReason,
-            claimedColorStandard = startResult.claimedColorStandard,
-            claimedColorTransfer = startResult.claimedColorTransfer,
-            width = encW,
-            height = encH,
-            cropRect = activeSensorCropRect(),
-            screenOrientation = currentScreenOrientation().name
-        ).copy(logCurveLabel = filterLabel)
-        logVideoSidecarJson = sidecar.toJsonString().replace("\"mode\": \"LOG_VIDEO\"", "\"mode\": \"NORMAL\"")
-        runCatching {
-            openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
-                it.write(logVideoSidecarJson!!.toByteArray(Charsets.UTF_8))
-            }
-        }.onFailure { ErebusLogger.w(TAG, "Failed writing NORMAL sidecar JSON: ${it.message}") }
 
-        if (uiState.recordGyroGcsv) {
-            val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
-            runCatching {
-                openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
-                    gyroRecorder = GyroRecorder(this).also {
-                        it.start(gcsvOut, realtimeOk, uiState.useFakeCamera)
-                    }
-                }
-            }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for NORMAL: ${it.message}") }
-        }
-
+        // Attach GL encoder sink immediately after recorder.start() for fastest first frame.
         glRenderer?.attachEncoderSink(
             EncoderSurfaceSink(
                 surface = startResult.inputSurface,
@@ -5801,10 +5847,55 @@ class CinemaCameraActivity : AppCompatActivity(),
                 startMonoNs = startResult.startMonoNs,
                 targetFps = ExposureMath.exactFpsValue(uiState.fps),
                 bitDepth = 8,
+                codecName = startResult.codecName,
                 onFrameEncoded = { recorder.noteFrameSubmitted() }
             ),
             glSurfaceView
         )
+        com.erebus.raw.logging.CaptureTrace.mark("sink.attached")
+
+        val sidecarStateSnap = uiState.copy(previewCurve = PreviewCurve.REC709)
+        val sidecarCrop = activeSensorCropRect()
+        val sidecarOrient = currentScreenOrientation().name
+        val recordGyroNow = uiState.recordGyroGcsv
+        val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
+        val fakeCamNow = uiState.useFakeCamera
+        runInBackground {
+            val sidecar = LogVideoNamer.buildSidecar(
+                clipStem = stem,
+                videoFilename = videoFilename,
+                state = sidecarStateSnap,
+                codecMime = startResult.codecMime,
+                codecName = startResult.codecName,
+                bitDepth = 8,
+                fallbackUsed = startResult.fallbackUsed,
+                fallbackReason = startResult.fallbackReason,
+                claimedColorStandard = startResult.claimedColorStandard,
+                claimedColorTransfer = startResult.claimedColorTransfer,
+                width = encW,
+                height = encH,
+                cropRect = sidecarCrop,
+                screenOrientation = sidecarOrient
+            ).copy(logCurveLabel = filterLabel)
+            val jsonText = sidecar.toJsonString().replace("\"mode\": \"LOG_VIDEO\"", "\"mode\": \"NORMAL\"")
+            logVideoSidecarJson = jsonText
+            runCatching {
+                openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
+                    it.write(jsonText.toByteArray(Charsets.UTF_8))
+                }
+                com.erebus.raw.logging.CaptureTrace.mark("sidecar.written")
+            }.onFailure { ErebusLogger.w(TAG, "Failed writing NORMAL sidecar JSON: ${it.message}") }
+
+            if (recordGyroNow && logVideoRecorder === recorder) {
+                runCatching {
+                    openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
+                        gyroRecorder = GyroRecorder(this).also {
+                            it.start(gcsvOut, realtimeOk, fakeCamNow)
+                        }
+                    }
+                }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for NORMAL: ${it.message}") }
+            }
+        }
 
         recordStartWallMs = recEpochMs
         uiState = uiState.copy(
@@ -5820,6 +5911,68 @@ class CinemaCameraActivity : AppCompatActivity(),
         )
         ErebusLogger.i(TAG, "REC START NORMAL $videoFilename (${encW}x${encH} @ ${uiState.fps}p filter=$filterLabel)")
         renderState()
+    }
+
+    private var glAdpfSession: Any? = null
+
+    private fun applyWarmupFixesState() {
+        val isVideoMode = uiState.captureMode != CaptureMode.RAW_PHOTO
+        if (!uiState.warmupFixesEnabled || !isVideoMode) {
+            releaseWarmupResources()
+            return
+        }
+        val want10Bit = (uiState.captureMode == CaptureMode.APPLE && uiState.appleHdrEnabled) ||
+            (uiState.captureMode == CaptureMode.LOG_VIDEO && uiState.logVideoBitDepth >= 10)
+        if (uiState.captureMode == CaptureMode.APPLE || uiState.captureMode == CaptureMode.LOG_VIDEO || uiState.captureMode == CaptureMode.NORMAL) {
+            glRenderer?.requestPrewarmEncoderGl(want10Bit)
+            glSurfaceView?.requestRender()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (glAdpfSession == null) {
+                val phm = getSystemService(Context.PERFORMANCE_HINT_SERVICE) as? android.os.PerformanceHintManager
+                val targetNs = (1_000_000_000.0 / uiState.fps.coerceAtLeast(24.0)).toLong()
+                val tids = intArrayOf(android.os.Process.myTid())
+                glAdpfSession = runCatching { phm?.createHintSession(tids, targetNs) }.getOrNull()
+                glRenderer?.attachAdpfSession(glAdpfSession, targetNs)
+            }
+        }
+    }
+
+    private fun releaseWarmupResources() {
+        glRenderer?.requestReleasePrewarmedEncoderGl()
+        glRenderer?.attachAdpfSession(null, 33_333_333L)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            (glAdpfSession as? android.os.PerformanceHintManager.Session)?.let { s ->
+                runCatching { s.close() }
+            }
+        }
+        glAdpfSession = null
+    }
+
+    private fun beginVideoCaptureTrace(
+        clipId: String,
+        resolution: String,
+        codecInfo: String,
+        hdrEnabled: Boolean,
+        filterOrLutId: String,
+        storageTarget: String
+    ) {
+        com.erebus.raw.logging.CaptureTrace.begin(
+            kind = "video",
+            modeName = uiState.captureMode.name,
+            clipId = clipId,
+            appVersion = BuildConfig.VERSION_NAME,
+            buildType = BuildConfig.BUILD_TYPE,
+            cameraId = uiState.cameraId,
+            physicalId = "",
+            resolution = resolution,
+            targetFps = uiState.fps,
+            codecInfo = codecInfo,
+            hdrEnabled = hdrEnabled,
+            filterOrLutId = filterOrLutId,
+            storageTarget = storageTarget,
+            audioEnabled = uiState.recordAudio
+        )
     }
 
     private fun startAppleVideoSession(forceSdrFallback: Boolean = false) {
@@ -5902,6 +6055,15 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
         currentClipName = clipPrefix
+        beginVideoCaptureTrace(
+            clipId = clipPrefix,
+            resolution = "${encW}x${encH}",
+            codecInfo = "${if (useHdr) "hevc10" else "h264"} (${bitrateMbps}Mbps)",
+            hdrEnabled = useHdr,
+            filterOrLutId = uiState.appleLookPreset.id,
+            storageTarget = if (safTreeUri != null) "SAF" else "local"
+        )
+        com.erebus.raw.logging.CaptureTrace.mark("preRecordCheck.done")
 
         var pendingPfd: ParcelFileDescriptor? = null
         var safDoc: DocumentFile? = null
@@ -5932,8 +6094,10 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         if (pendingPfd == null) {
             showBanner("Cannot open output MP4 file")
+            com.erebus.raw.logging.CaptureTrace.end("open_fd_failed")
             return
         }
+        com.erebus.raw.logging.CaptureTrace.mark("outputFds.opened")
 
         if (uiState.autoWb) {
             hardwareCameraController?.updateAutoWbRecordingLock(true, true)
@@ -5990,40 +6154,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         val startTcFrames = if (uiState.timecodeMode == TimecodeMode.TIME_OF_DAY) {
             ExposureMath.timeOfDayStartFrames(recEpochMs, uiState.fps)
         } else 0L
-        val sidecar = LogVideoNamer.buildSidecar(
-            clipStem = stem,
-            videoFilename = videoFilename,
-            state = uiState.copy(previewCurve = encodeCurve),
-            codecMime = startResult.codecMime,
-            codecName = startResult.codecName,
-            bitDepth = startResult.bitDepth,
-            fallbackUsed = startResult.fallbackUsed,
-            fallbackReason = startResult.fallbackReason,
-            claimedColorStandard = startResult.claimedColorStandard,
-            claimedColorTransfer = startResult.claimedColorTransfer,
-            width = encW,
-            height = encH,
-            cropRect = activeSensorCropRect(),
-            screenOrientation = currentScreenOrientation().name
-        ).copy(logCurveLabel = if (useHdr) "HLG 10-bit" else "SDR")
-        logVideoSidecarJson = sidecar.toJsonString().replace("\"mode\": \"LOG_VIDEO\"", "\"mode\": \"APPLE\"")
-        runCatching {
-            openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
-                it.write(logVideoSidecarJson!!.toByteArray(Charsets.UTF_8))
-            }
-        }.onFailure { ErebusLogger.w(TAG, "Failed writing APPLE sidecar JSON: ${it.message}") }
 
-        if (uiState.recordGyroGcsv) {
-            val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
-            runCatching {
-                openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
-                    gyroRecorder = GyroRecorder(this).also {
-                        it.start(gcsvOut, realtimeOk, uiState.useFakeCamera)
-                    }
-                }
-            }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for APPLE: ${it.message}") }
-        }
-
+        // Attach the GL encoder sink IMMEDIATELY after recorder.start() so encoding begins
+        // without waiting on sidecar JSON disk I/O or IMU sensor registration.
         glRenderer?.attachEncoderSink(
             EncoderSurfaceSink(
                 surface = startResult.inputSurface,
@@ -6070,6 +6203,51 @@ class CinemaCameraActivity : AppCompatActivity(),
             ),
             glSurfaceView
         )
+        com.erebus.raw.logging.CaptureTrace.mark("sink.attached")
+
+        // Write sidecar JSON & start IMU capture off the critical REC-to-first-frame path.
+        val sidecarStateSnap = uiState.copy(previewCurve = encodeCurve)
+        val sidecarCrop = activeSensorCropRect()
+        val sidecarOrient = currentScreenOrientation().name
+        val recordGyroNow = uiState.recordGyroGcsv
+        val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
+        val fakeCamNow = uiState.useFakeCamera
+        runInBackground {
+            val sidecar = LogVideoNamer.buildSidecar(
+                clipStem = stem,
+                videoFilename = videoFilename,
+                state = sidecarStateSnap,
+                codecMime = startResult.codecMime,
+                codecName = startResult.codecName,
+                bitDepth = startResult.bitDepth,
+                fallbackUsed = startResult.fallbackUsed,
+                fallbackReason = startResult.fallbackReason,
+                claimedColorStandard = startResult.claimedColorStandard,
+                claimedColorTransfer = startResult.claimedColorTransfer,
+                width = encW,
+                height = encH,
+                cropRect = sidecarCrop,
+                screenOrientation = sidecarOrient
+            ).copy(logCurveLabel = if (useHdr) "HLG 10-bit" else "SDR")
+            val jsonText = sidecar.toJsonString().replace("\"mode\": \"LOG_VIDEO\"", "\"mode\": \"APPLE\"")
+            logVideoSidecarJson = jsonText
+            runCatching {
+                openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
+                    it.write(jsonText.toByteArray(Charsets.UTF_8))
+                }
+                com.erebus.raw.logging.CaptureTrace.mark("sidecar.written")
+            }.onFailure { ErebusLogger.w(TAG, "Failed writing APPLE sidecar JSON: ${it.message}") }
+
+            if (recordGyroNow && logVideoRecorder === recorder) {
+                runCatching {
+                    openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
+                        gyroRecorder = GyroRecorder(this).also {
+                            it.start(gcsvOut, realtimeOk, fakeCamNow)
+                        }
+                    }
+                }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for APPLE: ${it.message}") }
+            }
+        }
 
         recordStartWallMs = recEpochMs
         uiState = uiState.copy(
@@ -6178,6 +6356,15 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         val clipPrefix = ClipNamer.nextClipName(this, existingDir = clipsDir)
         currentClipName = clipPrefix
+        beginVideoCaptureTrace(
+            clipId = clipPrefix,
+            resolution = "${encW}x${encH}",
+            codecInfo = "${uiState.logVideoCodec.id} (${uiState.logVideoBitDepth}-bit, ${uiState.logVideoBitrate.label})",
+            hdrEnabled = uiState.logVideoBitDepth >= 10,
+            filterOrLutId = uiState.previewCurve.name,
+            storageTarget = if (safTreeUri != null) "SAF" else "local"
+        )
+        com.erebus.raw.logging.CaptureTrace.mark("preRecordCheck.done")
 
         var pendingPfd: ParcelFileDescriptor? = null
         var safDoc: DocumentFile? = null
@@ -6272,42 +6459,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             0L
         }
 
-        val sidecar = LogVideoNamer.buildSidecar(
-            clipStem = stem,
-            videoFilename = videoFilename,
-            state = uiState,
-            codecMime = startResult.codecMime,
-            codecName = startResult.codecName,
-            bitDepth = startResult.bitDepth,
-            fallbackUsed = startResult.fallbackUsed,
-            fallbackReason = startResult.fallbackReason,
-            claimedColorStandard = startResult.claimedColorStandard,
-            claimedColorTransfer = startResult.claimedColorTransfer,
-            width = encW,
-            height = encH,
-            cropRect = cropRect,
-            screenOrientation = currentScreenOrientation().name,
-            recordedAtMs = recEpochMs
-        )
-        val sidecarJson = sidecar.toJsonString()
-        logVideoSidecarJson = sidecarJson
-        runCatching {
-            openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
-                it.write(sidecarJson.toByteArray(Charsets.UTF_8))
-            }
-        }.onFailure { ErebusLogger.w(TAG, "Failed writing LOG sidecar: ${it.message}") }
-
-        if (uiState.recordGyroGcsv) {
-            val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
-            runCatching {
-                openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
-                    gyroRecorder = GyroRecorder(this).also {
-                        it.start(gcsvOut, realtimeOk, uiState.useFakeCamera)
-                    }
-                }
-            }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for LOG: ${it.message}") }
-        }
-
+        // Attach GL encoder sink immediately after recorder.start() for fastest first frame.
         glRenderer?.attachEncoderSink(
             EncoderSurfaceSink(
                 surface = startResult.inputSurface,
@@ -6322,6 +6474,50 @@ class CinemaCameraActivity : AppCompatActivity(),
             ),
             glSurfaceView
         )
+        com.erebus.raw.logging.CaptureTrace.mark("sink.attached")
+
+        val sidecarStateSnap = uiState
+        val sidecarOrient = currentScreenOrientation().name
+        val recordGyroNow = uiState.recordGyroGcsv
+        val realtimeOk = uiState.useFakeCamera || (capabilityReport?.featureGate?.timestampRealtimeOk ?: false)
+        val fakeCamNow = uiState.useFakeCamera
+        runInBackground {
+            val sidecar = LogVideoNamer.buildSidecar(
+                clipStem = stem,
+                videoFilename = videoFilename,
+                state = sidecarStateSnap,
+                codecMime = startResult.codecMime,
+                codecName = startResult.codecName,
+                bitDepth = startResult.bitDepth,
+                fallbackUsed = startResult.fallbackUsed,
+                fallbackReason = startResult.fallbackReason,
+                claimedColorStandard = startResult.claimedColorStandard,
+                claimedColorTransfer = startResult.claimedColorTransfer,
+                width = encW,
+                height = encH,
+                cropRect = cropRect,
+                screenOrientation = sidecarOrient,
+                recordedAtMs = recEpochMs
+            )
+            val sidecarJson = sidecar.toJsonString()
+            logVideoSidecarJson = sidecarJson
+            runCatching {
+                openSidecarOutputStream(clipsDir, jsonFilename, "application/json")?.use {
+                    it.write(sidecarJson.toByteArray(Charsets.UTF_8))
+                }
+                com.erebus.raw.logging.CaptureTrace.mark("sidecar.written")
+            }.onFailure { ErebusLogger.w(TAG, "Failed writing LOG sidecar: ${it.message}") }
+
+            if (recordGyroNow && logVideoRecorder === recorder) {
+                runCatching {
+                    openSidecarOutputStream(clipsDir, "$stem.gcsv", "text/csv")?.let { gcsvOut ->
+                        gyroRecorder = GyroRecorder(this).also {
+                            it.start(gcsvOut, realtimeOk, fakeCamNow)
+                        }
+                    }
+                }.onFailure { ErebusLogger.w(TAG, "Failed starting gyro recorder for LOG: ${it.message}") }
+            }
+        }
 
         val fallbackMsg = if (startResult.fallbackUsed) {
             startResult.fallbackReason ?: "Fallback to H.264 8-bit encoder"
@@ -6470,6 +6666,23 @@ class CinemaCameraActivity : AppCompatActivity(),
         val screenOrient = currentScreenOrientation()
         uiState = uiState.copy(photoCapturing = true)
         renderState()
+        com.erebus.raw.logging.CaptureTrace.begin(
+            kind = "photo",
+            modeName = uiState.captureMode.name,
+            clipId = "photo_${System.currentTimeMillis()}",
+            appVersion = BuildConfig.VERSION_NAME,
+            buildType = BuildConfig.BUILD_TYPE,
+            cameraId = uiState.cameraId,
+            physicalId = "",
+            resolution = "${uiState.width}x${uiState.height}",
+            targetFps = uiState.fps,
+            codecInfo = outFormat.name,
+            hdrEnabled = uiState.photoHdrBracketEnabled,
+            filterOrLutId = if (applyFilmFilter) filterSpec.id else "none",
+            storageTarget = "MediaStore",
+            audioEnabled = false
+        )
+        com.erebus.raw.logging.CaptureTrace.mark("request.submitted")
 
         runInBackground {
             if (needTempFlash) {
@@ -6483,6 +6696,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             for (shotIdx in 0 until burstCount) {
                 if (isActivityStoppedOrDead()) break
                 val useLut = applyFilmFilter && loadedLut != null
+                com.erebus.raw.logging.CaptureTrace.mark("process.start")
                 val dngFilename = if (useLut) {
                     PhotoMediaStoreHelper.photoFilteredDngFilename(baseName, filterSpec.id, shotIdx, burstCount)
                 } else {
@@ -6539,6 +6753,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                         if (!outFormat.savesDng) savedNames.add(jpgFilename)
                     }
                     ErebusLogger.i(TAG, "Saved photo ($outFormat, lut=$useLut) to Pictures/Erebus/$dngFilename (orient=$screenOrient)")
+                    com.erebus.raw.logging.CaptureTrace.mark("jpeg.finish.done")
                 } else {
                     pendingDng?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
                     pendingJpg?.let { PhotoMediaStoreHelper.abortPendingDng(this, it) }
@@ -6558,6 +6773,8 @@ class CinemaCameraActivity : AppCompatActivity(),
                 refreshTelemetrySnapshot(runDiskBenchmark = false)
                 refreshLastClipThumbnail()
                 renderState()
+                com.erebus.raw.logging.CaptureTrace.mark("ui.idle")
+                com.erebus.raw.logging.CaptureTrace.end(if (savedNames.isNotEmpty()) "ok" else "failed")
                 val summary = if (savedNames.isNotEmpty()) {
                     "Saved"
                 } else {
@@ -7035,11 +7252,13 @@ class CinemaCameraActivity : AppCompatActivity(),
         val wasLog = uiState.activeRecordingMode == CaptureMode.LOG_VIDEO ||
             uiState.activeRecordingMode == CaptureMode.NORMAL ||
             uiState.activeRecordingMode == CaptureMode.APPLE
+        com.erebus.raw.logging.CaptureTrace.mark("stop.tap")
         val imuSamples = runCatching { gyroRecorder?.stop() }.getOrNull() ?: 0L
         gyroRecorder = null
 
         if (wasLog) {
             glRenderer?.detachEncoderSink(glSurfaceView)
+            com.erebus.raw.logging.CaptureTrace.mark("sink.detached")
             val recRef = logVideoRecorder
             val encCountBefore = recRef?.encodedFrameCount() ?: uiState.recordedFrames
             runCatching { recRef?.stop() }
@@ -7114,6 +7333,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         rawRecordingLocalFile = null
         rawRecordingSafDoc = null
+        com.erebus.raw.logging.CaptureTrace.mark("file.finalized")
+        com.erebus.raw.logging.CaptureTrace.mark("ui.idle")
+        com.erebus.raw.logging.CaptureTrace.end(reason)
         activeContainerFd = -1
         activeAudioFd = -1
         runCatching {

@@ -253,8 +253,10 @@ class LogVideoRecorder {
                         MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
                     }
                     configureEncoderWithOptionalHints(c, fmt, fpsInt)
+                    com.erebus.raw.logging.CaptureTrace.mark("recorder.configured")
                     val s = c.createInputSurface()
                     c.start()
+                    com.erebus.raw.logging.CaptureTrace.mark("recorder.started")
                     codec = c
                     surface = s
                     bitDepth = 10
@@ -289,8 +291,10 @@ class LogVideoRecorder {
                     MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
                 }
                 configureEncoderWithOptionalHints(c, fmt, fpsInt)
+                com.erebus.raw.logging.CaptureTrace.mark("recorder.configured")
                 val s = c.createInputSurface()
                 c.start()
+                com.erebus.raw.logging.CaptureTrace.mark("recorder.started")
                 codec = c
                 surface = s
                 bitDepth = 8
@@ -341,8 +345,10 @@ class LogVideoRecorder {
                 MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             }
             configureEncoderWithOptionalHints(c, avcFormat, fpsInt)
+            com.erebus.raw.logging.CaptureTrace.mark("recorder.configured")
             val s = c.createInputSurface()
             c.start()
+            com.erebus.raw.logging.CaptureTrace.mark("recorder.started")
             codec = c
             surface = s
         }
@@ -417,6 +423,9 @@ class LogVideoRecorder {
         runCatching { audioCaptureThread?.join(1500L) }
         runCatching { videoDrainThread?.join(3000L) }
         runCatching { audioDrainThread?.join(2000L) }
+        if (wasRunning) {
+            com.erebus.raw.logging.CaptureTrace.mark("encoder.drained")
+        }
         audioCaptureThread = null
         videoDrainThread = null
         audioDrainThread = null
@@ -442,6 +451,9 @@ class LogVideoRecorder {
             }
             if (muxerStarted) {
                 runCatching { muxer?.stop() }
+                if (wasRunning) {
+                    com.erebus.raw.logging.CaptureTrace.mark("muxer.stopped")
+                }
             }
             preMuxQueue.clear()
             runCatching { muxer?.release() }
@@ -593,7 +605,10 @@ class LogVideoRecorder {
                         val buf = codec.getOutputBuffer(outIdx)
                         if (buf != null && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
                             writeSampleWhenReady(videoTrackIndex, buf, info)
-                            encodedFrames.incrementAndGet()
+                            val nEnc = encodedFrames.incrementAndGet()
+                            if (nEnc == 1L) {
+                                com.erebus.raw.logging.CaptureTrace.mark("encoder.firstFrameOut")
+                            }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -664,6 +679,7 @@ class LogVideoRecorder {
         if (ready && !muxerStarted) {
             muxer?.start()
             muxerStarted = true
+            com.erebus.raw.logging.CaptureTrace.mark("muxer.started")
             flushPreMuxQueueLocked()
             muxerLock.notifyAll()
         }
@@ -695,6 +711,7 @@ class LogVideoRecorder {
         buffer.limit(info.offset + info.size)
         runCatching {
             muxer?.writeSampleData(trackIndex, buffer, relInfo)
+            com.erebus.raw.logging.CaptureTrace.addBytesWritten(info.size.toLong())
         }.onFailure { err ->
             ErebusLogger.e(TAG, "LOG VIDEO muxer write failed: ${err.message}", err)
             writeError.set(true)

@@ -2677,6 +2677,392 @@ namespace motioncam {
         }
     }
 
+    namespace {
+        inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+        inline float smoothstepCpp(float e0, float e1, float x) {
+            const float t = clamp01((x - e0) / std::max(1e-6f, e1 - e0));
+            return t * t * (3.0f - 2.0f * t);
+        }
+        inline float hueWeightCpp(float h, float center, float halfWidth) {
+            float d = std::fmod(std::abs(h - center), 360.0f);
+            d = std::min(d, 360.0f - d);
+            const float t = clamp01(d / halfWidth);
+            return 0.5f + 0.5f * std::cos(3.14159265f * t);
+        }
+
+        // 4096-entry filmic base tone LUT (linear [0..1] -> display sRGB [0..1]).
+        // Matches Quick Share "Standard" AgX-style mid-contrast and smooth highlight roll-off.
+        const std::vector<float>& getFilmicBaseToneLut() {
+            static const std::vector<float> lut = []() {
+                constexpr int N = 4096;
+                std::vector<float> t(N);
+                for (int i = 0; i < N; ++i) {
+                    const float x = static_cast<float>(i) / static_cast<float>(N - 1);
+                    // Exposure lift + gentle S-curve shoulder (highlights roll off cleanly instead of clipping hard)
+                    const float lifted = x * 1.15f;
+                    const float filmic = (lifted * (2.51f * lifted + 0.03f)) /
+                                         (lifted * (2.43f * lifted + 0.59f) + 0.14f);
+                    // Gentle contrast blend against plain sRGB so blacks stay rich without crushing skin shadows
+                    const float base = clamp01(filmic);
+                    const float srgb = (base <= 0.0031308f)
+                        ? (12.92f * base)
+                        : (1.055f * std::pow(base, 1.0f / 2.4f) - 0.055f);
+                    // Subtle toe-to-shoulder S-curve in display space
+                    const float sc = srgb * srgb * (3.0f - 2.0f * srgb);
+                    t[i] = clamp01(srgb * 0.72f + sc * 0.28f);
+                }
+                t[0] = 0.0f;
+                return t;
+            }();
+            return lut;
+        }
+    }
+
+    float ImageProcessor::evalFilmicBaseToneSrgb(const float linearIn) {
+        const auto& lut = getFilmicBaseToneLut();
+        const float idxF = clamp01(linearIn) * static_cast<float>(lut.size() - 1);
+        const int i0 = static_cast<int>(idxF);
+        const int i1 = std::min(static_cast<int>(lut.size() - 1), i0 + 1);
+        const float f = idxF - static_cast<float>(i0);
+        return lut[i0] * (1.0f - f) + lut[i1] * f;
+    }
+
+    void ImageProcessor::applyMemoryColorSculptingBgr8(cv::Mat& bgr8, const float strength, const float satLift) {
+        if (bgr8.empty() || bgr8.type() != CV_8UC3 || strength <= 0.001f) return;
+        const float s = clamp01(strength);
+        const int rows = bgr8.rows;
+        const int cols = bgr8.cols;
+        const float inv255 = 1.0f / 255.0f;
+        auto sculptBand = [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                uint8_t* p = bgr8.ptr<uint8_t>(y);
+                for (int x = 0; x < cols; ++x) {
+                    const float b = p[x * 3 + 0] * inv255;
+                    const float g = p[x * 3 + 1] * inv255;
+                    const float r = p[x * 3 + 2] * inv255;
+                    const float maxC = std::max(r, std::max(g, b));
+                    const float minC = std::min(r, std::min(g, b));
+                    const float d = maxC - minC;
+                    const float S = (maxC > 1e-6f) ? (d / maxC) : 0.0f;
+                    const float V = maxC;
+                    float H = 0.0f;
+                    if (d > 1e-6f) {
+                        if (maxC == r) H = 60.0f * std::fmod((g - b) / d + 6.0f, 6.0f);
+                        else if (maxC == g) H = 60.0f * (((b - r) / d) + 2.0f);
+                        else H = 60.0f * (((r - g) / d) + 4.0f);
+                    }
+                    const float chromaGate = smoothstepCpp(0.05f, 0.18f, S) *
+                                             smoothstepCpp(0.06f, 0.18f, V) *
+                                             (1.0f - smoothstepCpp(0.88f, 0.98f, V)) * s;
+                    const float wSkin = hueWeightCpp(H, 26.0f, 18.0f);
+                    const float wFol  = hueWeightCpp(H, 95.0f, 35.0f);
+                    const float wSky  = hueWeightCpp(H, 212.0f, 32.0f);
+                    const float dH = wSkin * 1.5f + wFol * 9.0f + wSky * (-2.0f);
+                    const float dS = wSkin * (-0.04f * S) + wFol * (-0.12f * S) + wSky * (0.08f * S * (1.0f - S));
+                    const float dV = wSkin * (0.02f * (1.0f - V)) + wFol * (-0.05f * V) +
+                                     wSky * (-0.08f * V * smoothstepCpp(0.40f, 0.85f, V));
+                    float hOut = std::fmod(H + chromaGate * dH + 360.0f, 360.0f);
+                    // Small global saturation lift with skin-tone protection
+                    const float protLift = 1.0f + (satLift - 1.0f) * s * (1.0f - 0.70f * wSkin);
+                    float sOut = clamp01((S + chromaGate * dS) * protLift);
+                    float vOut = clamp01(V + chromaGate * dV);
+                    const float c = vOut * sOut;
+                    const float xh = c * (1.0f - std::abs(std::fmod(hOut / 60.0f, 2.0f) - 1.0f));
+                    const float m = vOut - c;
+                    float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+                    if (hOut < 60.0f)       { r1 = c;  g1 = xh; b1 = 0.0f; }
+                    else if (hOut < 120.0f) { r1 = xh; g1 = c;  b1 = 0.0f; }
+                    else if (hOut < 180.0f) { r1 = 0.0f; g1 = c;  b1 = xh; }
+                    else if (hOut < 240.0f) { r1 = 0.0f; g1 = xh; b1 = c;  }
+                    else if (hOut < 300.0f) { r1 = xh; g1 = 0.0f; b1 = c;  }
+                    else                    { r1 = c;  g1 = 0.0f; b1 = xh; }
+                    p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b1 + m) * 255.0f + 0.5f);
+                    p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g1 + m) * 255.0f + 0.5f);
+                    p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r1 + m) * 255.0f + 0.5f);
+                }
+            }
+        };
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        const int numWorkers = (rows >= 128) ? std::max(1, std::min(8, hw > 0 ? hw : 4)) : 1;
+        if (numWorkers == 1) {
+            sculptBand(0, rows);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(numWorkers));
+            for (int t = 0; t < numWorkers; ++t) {
+                threads.emplace_back(sculptBand, (rows * t) / numWorkers, (rows * (t + 1)) / numWorkers);
+            }
+            for (auto& th : threads) th.join();
+        }
+    }
+
+    void ImageProcessor::applyChromaDenoiseBgr8(cv::Mat& bgr8, const int iso) {
+        if (bgr8.empty() || bgr8.type() != CV_8UC3 || iso < 800) return;
+        cv::Mat ycrcb;
+        cv::cvtColor(bgr8, ycrcb, cv::COLOR_BGR2YCrCb);
+        std::vector<cv::Mat> ch;
+        cv::split(ycrcb, ch);
+        const int ksize = (iso >= 3200) ? 5 : 3;
+        const double sigma = (iso >= 3200) ? 1.4 : 0.9;
+        cv::Mat crBlur, cbBlur;
+        cv::GaussianBlur(ch[1], crBlur, cv::Size(ksize, ksize), sigma);
+        cv::GaussianBlur(ch[2], cbBlur, cv::Size(ksize, ksize), sigma);
+        const float blend = (iso >= 3200) ? 0.65f : 0.40f;
+        cv::addWeighted(crBlur, blend, ch[1], 1.0 - blend, 0.0, ch[1]);
+        cv::addWeighted(cbBlur, blend, ch[2], 1.0 - blend, 0.0, ch[2]);
+        cv::merge(ch, ycrcb);
+        cv::cvtColor(ycrcb, bgr8, cv::COLOR_YCrCb2BGR);
+    }
+
+    void ImageProcessor::applyLumaUnsharpMaskBgr8(cv::Mat& bgr8, const int iso, const float baseAmount) {
+        if (bgr8.empty() || bgr8.type() != CV_8UC3 || baseAmount <= 0.001f) return;
+        // Scale radius to image width (~1.0-1.4 px at 12 MP 4000px wide)
+        const double sigma = std::max(0.85, std::min(1.5, static_cast<double>(bgr8.cols) / 3200.0));
+        // Reduce sharpening smoothly at high ISO so grain is not amplified
+        float isoFactor = 1.0f;
+        if (iso >= 1600) isoFactor = 0.70f;
+        if (iso >= 3200) isoFactor = 0.45f;
+        const float amount = baseAmount * isoFactor;
+        constexpr float threshold = 2.0f;        // ~2/255 dead-zone
+        constexpr float maxOvershoot = 7.0f;     // < 2.8% of 255 on a step edge
+
+        cv::Mat ycrcb;
+        cv::cvtColor(bgr8, ycrcb, cv::COLOR_BGR2YCrCb);
+        std::vector<cv::Mat> ch;
+        cv::split(ycrcb, ch);
+        cv::Mat blurY;
+        cv::GaussianBlur(ch[0], blurY, cv::Size(0, 0), sigma);
+
+        auto sharpenBand = [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                uint8_t* yRow = ch[0].ptr<uint8_t>(y);
+                const uint8_t* bRow = blurY.ptr<uint8_t>(y);
+                for (int x = 0; x < ch[0].cols; ++x) {
+                    const float orig = static_cast<float>(yRow[x]);
+                    const float diff = orig - static_cast<float>(bRow[x]);
+                    if (std::abs(diff) <= threshold) continue;
+                    // Attenuate sharpening to zero near clipped highlights to avoid white halos
+                    const float hiGate = 1.0f - smoothstepCpp(215.0f, 245.0f, orig);
+                    float delta = diff * amount * hiGate;
+                    if (delta > maxOvershoot) delta = maxOvershoot;
+                    else if (delta < -maxOvershoot) delta = -maxOvershoot;
+                    const float v = std::max(0.0f, std::min(255.0f, orig + delta));
+                    yRow[x] = static_cast<uint8_t>(v + 0.5f);
+                }
+            }
+        };
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        const int numWorkers = (ch[0].rows >= 128) ? std::max(1, std::min(8, hw > 0 ? hw : 4)) : 1;
+        if (numWorkers == 1) {
+            sharpenBand(0, ch[0].rows);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(numWorkers));
+            for (int t = 0; t < numWorkers; ++t) {
+                threads.emplace_back(sharpenBand, (ch[0].rows * t) / numWorkers, (ch[0].rows * (t + 1)) / numWorkers);
+            }
+            for (auto& th : threads) th.join();
+        }
+        cv::merge(ch, ycrcb);
+        cv::cvtColor(ycrcb, bgr8, cv::COLOR_YCrCb2BGR);
+    }
+
+    void ImageProcessor::finishMergedJpegBgr8(
+        cv::Mat& bgr8,
+        const int iso,
+        const int lutSize,
+        const float* lutRgbData,
+        const float* domainMin3,
+        const float* domainMax3)
+    {
+        if (bgr8.empty() || bgr8.type() != CV_8UC3) return;
+        // Merged/HDR JPEG already has tone mapping — do NOT double tone-map!
+        applyMemoryColorSculptingBgr8(bgr8, 0.55f, 1.03f);
+        if (lutSize >= 2 && lutRgbData != nullptr) {
+            const float dMinDef[3] = { 0.0f, 0.0f, 0.0f };
+            const float dMaxDef[3] = { 1.0f, 1.0f, 1.0f };
+            const float* dMin = domainMin3 ? domainMin3 : dMinDef;
+            const float* dMax = domainMax3 ? domainMax3 : dMaxDef;
+            const float inv255 = 1.0f / 255.0f;
+            for (int y = 0; y < bgr8.rows; ++y) {
+                uint8_t* p = bgr8.ptr<uint8_t>(y);
+                for (int x = 0; x < bgr8.cols; ++x) {
+                    float r = p[x * 3 + 2] * inv255;
+                    float g = p[x * 3 + 1] * inv255;
+                    float b = p[x * 3 + 0] * inv255;
+                    sampleLut3DTrilinear(r, g, b, lutSize, lutRgbData, dMin, dMax, r, g, b);
+                    p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b) * 255.0f + 0.5f);
+                    p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g) * 255.0f + 0.5f);
+                    p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r) * 255.0f + 0.5f);
+                }
+            }
+        }
+        applyLumaUnsharpMaskBgr8(bgr8, iso, 0.45f);
+    }
+
+    cv::Mat ImageProcessor::renderReadyToShareJpegBgr16(
+        const cv::Mat& bayerU16,
+        const RawCameraMetadata& cameraMetadata,
+        const RawImageMetadata& imageMetadata,
+        const ScreenOrientation orientation,
+        const int curveMode,
+        const bool monitorAsRec709,
+        const float* rec709ToTarget3x3,
+        const float* targetToRec7093x3,
+        const int lutSize,
+        const float* lutRgbData,
+        const float* domainMin3,
+        const float* domainMax3,
+        const float colorChroma,
+        const float colorShadow)
+    {
+        if (bayerU16.empty() || bayerU16.type() != CV_16U || bayerU16.cols < 16 || bayerU16.rows < 16) {
+            return cv::Mat();
+        }
+        const int fullW = bayerU16.cols;
+        const int fullH = bayerU16.rows;
+        int cropL = 0, cropT = 0, cropW = fullW & ~1, cropH = fullH & ~1;
+        if (imageMetadata.exportBurnCrop && imageMetadata.exportCropWidth >= 16 && imageMetadata.exportCropHeight >= 16) {
+            cropL = std::max(0, std::min(fullW - 16, imageMetadata.exportCropLeft)) & ~1;
+            cropT = std::max(0, std::min(fullH - 16, imageMetadata.exportCropTop)) & ~1;
+            cropW = std::max(16, std::min(fullW - cropL, imageMetadata.exportCropWidth)) & ~1;
+            cropH = std::max(16, std::min(fullH - cropT, imageMetadata.exportCropHeight)) & ~1;
+        }
+        cv::Mat cropView = bayerU16(cv::Rect(cropL, cropT, cropW, cropH)).clone();
+
+        // Step (a): Edge-aware Bayer demosaic (falls back to bilinear on error)
+        const int cfa = static_cast<int>(cameraMetadata.sensorArrangment);
+        int eaCode = cv::COLOR_BayerBG2BGR_EA;
+        if (cfa == 0) eaCode = cv::COLOR_BayerBG2BGR_EA;      // RGGB in OpenCV naming
+        else if (cfa == 1) eaCode = cv::COLOR_BayerGB2BGR_EA; // GRBG
+        else if (cfa == 2) eaCode = cv::COLOR_BayerGR2BGR_EA; // GBRG
+        else eaCode = cv::COLOR_BayerRG2BGR_EA;               // BGGR
+
+        cv::Mat demosaiced16;
+        try {
+            cv::demosaicing(cropView, demosaiced16, eaCode, 3);
+        } catch (...) {
+            // Fall back cleanly to existing bilinear path if edge-aware demosaic fails
+            cv::Mat fb = renderFilteredBgrFromBayer16(
+                bayerU16, cameraMetadata, imageMetadata, orientation,
+                curveMode, monitorAsRec709, rec709ToTarget3x3, targetToRec7093x3,
+                lutSize, lutRgbData, domainMin3, domainMax3, colorChroma, colorShadow);
+            return fb;
+        }
+
+        cv::Mat cameraToPcs, pcsToSrgb;
+        cv::Vec3f cameraWhite;
+        ImageProcessor::createSrgbMatrix(cameraMetadata, imageMetadata, imageMetadata.asShot, cameraWhite, cameraToPcs, pcsToSrgb);
+        cv::Mat cameraToSrgb = pcsToSrgb * cameraToPcs;
+        const float m00 = cameraToSrgb.at<float>(0, 0), m01 = cameraToSrgb.at<float>(0, 1), m02 = cameraToSrgb.at<float>(0, 2);
+        const float m10 = cameraToSrgb.at<float>(1, 0), m11 = cameraToSrgb.at<float>(1, 1), m12 = cameraToSrgb.at<float>(1, 2);
+        const float m20 = cameraToSrgb.at<float>(2, 0), m21 = cameraToSrgb.at<float>(2, 1), m22 = cameraToSrgb.at<float>(2, 2);
+
+        const int whiteLevel = cameraMetadata.getWhiteLevel(imageMetadata);
+        const auto& blackLevel = cameraMetadata.getBlackLevel(imageMetadata);
+        const float blAvg = blackLevel.empty() ? 0.0f : blackLevel[0];
+        const float invDenom = 1.0f / std::max(1.0f, static_cast<float>(whiteLevel) - blAvg);
+        const float rawAs0 = imageMetadata.asShot[0] > 0.0f ? imageMetadata.asShot[0] : 1.0f;
+        const float rawAs1 = imageMetadata.asShot[1] > 0.0f ? imageMetadata.asShot[1] : 1.0f;
+        const float rawAs2 = imageMetadata.asShot[2] > 0.0f ? imageMetadata.asShot[2] : 1.0f;
+        const float maxAs = std::max(rawAs0, std::max(rawAs1, rawAs2));
+        const float cap0 = rawAs0 / maxAs, cap1 = rawAs1 / maxAs, cap2 = rawAs2 / maxAs;
+
+        // Step (b): WB + colour matrix + filmic base tone curve (4096-entry LUT)
+        const bool hasLut = (lutSize >= 2 && lutRgbData != nullptr);
+        const float dMinDef[3] = { 0.0f, 0.0f, 0.0f };
+        const float dMaxDef[3] = { 1.0f, 1.0f, 1.0f };
+        const float* dMin = domainMin3 ? domainMin3 : dMinDef;
+        const float* dMax = domainMax3 ? domainMax3 : dMaxDef;
+
+        cv::Mat bgr8(cropH, cropW, CV_8UC3);
+        const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
+        const int numWorkers = (cropH >= 128) ? std::max(1, std::min(8, hwThreads > 0 ? hwThreads : 4)) : 1;
+        auto toneBand = [&](int yStart, int yEnd) {
+            for (int y = yStart; y < yEnd; ++y) {
+                const uint16_t* src = demosaiced16.ptr<uint16_t>(y);
+                uint8_t* dst = bgr8.ptr<uint8_t>(y);
+                for (int x = 0; x < cropW; ++x) {
+                    const float b = std::min(cap2, clamp01((static_cast<float>(src[x * 3 + 0]) - blAvg) * invDenom));
+                    const float g = std::min(cap1, clamp01((static_cast<float>(src[x * 3 + 1]) - blAvg) * invDenom));
+                    const float r = std::min(cap0, clamp01((static_cast<float>(src[x * 3 + 2]) - blAvg) * invDenom));
+                    float linR = std::max(0.0f, m00 * r + m01 * g + m02 * b);
+                    float linG = std::max(0.0f, m10 * r + m11 * g + m12 * b);
+                    float linB = std::max(0.0f, m20 * r + m21 * g + m22 * b);
+                    if (std::abs(colorShadow) > 1e-4f) {
+                        const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
+                        const float lift = colorShadow * 0.08f * std::exp(-lum * 8.0f);
+                        linR = std::max(0.0f, linR + lift);
+                        linG = std::max(0.0f, linG + lift);
+                        linB = std::max(0.0f, linB + lift);
+                    }
+                    if (std::abs(colorChroma - 1.0f) > 1e-4f) {
+                        const float lum = 0.2126f * linR + 0.7152f * linG + 0.0722f * linB;
+                        linR = std::max(0.0f, lum + (linR - lum) * colorChroma);
+                        linG = std::max(0.0f, lum + (linG - lum) * colorChroma);
+                        linB = std::max(0.0f, lum + (linB - lum) * colorChroma);
+                    }
+                    const float sr = evalFilmicBaseToneSrgb(linR);
+                    const float sg = evalFilmicBaseToneSrgb(linG);
+                    const float sb = evalFilmicBaseToneSrgb(linB);
+                    dst[x * 3 + 0] = static_cast<uint8_t>(sb * 255.0f + 0.5f);
+                    dst[x * 3 + 1] = static_cast<uint8_t>(sg * 255.0f + 0.5f);
+                    dst[x * 3 + 2] = static_cast<uint8_t>(sr * 255.0f + 0.5f);
+                }
+            }
+        };
+        if (numWorkers == 1) {
+            toneBand(0, cropH);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(static_cast<size_t>(numWorkers));
+            for (int t = 0; t < numWorkers; ++t) {
+                threads.emplace_back(toneBand, (cropH * t) / numWorkers, (cropH * (t + 1)) / numWorkers);
+            }
+            for (auto& th : threads) th.join();
+        }
+
+        // Exact finishing order:
+        // (1) Light chroma-only denoise at high ISO
+        applyChromaDenoiseBgr8(bgr8, imageMetadata.iso);
+        // (2) Base colour (memory-colour sculpting + subtle sat lift with skin protection)
+        applyMemoryColorSculptingBgr8(bgr8, 1.0f, 1.06f);
+        // (3) Optional filter LUT (applied AFTER base tone + colour, BEFORE sharpen)
+        if (hasLut) {
+            const float inv255 = 1.0f / 255.0f;
+            for (int y = 0; y < cropH; ++y) {
+                uint8_t* p = bgr8.ptr<uint8_t>(y);
+                for (int x = 0; x < cropW; ++x) {
+                    float r = p[x * 3 + 2] * inv255;
+                    float g = p[x * 3 + 1] * inv255;
+                    float b = p[x * 3 + 0] * inv255;
+                    sampleLut3DTrilinear(r, g, b, lutSize, lutRgbData, dMin, dMax, r, g, b);
+                    p[x * 3 + 0] = static_cast<uint8_t>(clamp01(b) * 255.0f + 0.5f);
+                    p[x * 3 + 1] = static_cast<uint8_t>(clamp01(g) * 255.0f + 0.5f);
+                    p[x * 3 + 2] = static_cast<uint8_t>(clamp01(r) * 255.0f + 0.5f);
+                }
+            }
+        }
+        // (4) Luma-only unsharp mask LAST (halo-limited, ISO-scaled)
+        applyLumaUnsharpMaskBgr8(bgr8, imageMetadata.iso, 0.50f);
+
+        cv::Mat rotated;
+        switch (orientation) {
+            case ScreenOrientation::PORTRAIT:
+                cv::rotate(bgr8, rotated, cv::ROTATE_90_CLOCKWISE);
+                return rotated;
+            case ScreenOrientation::REVERSE_PORTRAIT:
+                cv::rotate(bgr8, rotated, cv::ROTATE_90_COUNTERCLOCKWISE);
+                return rotated;
+            case ScreenOrientation::REVERSE_LANDSCAPE:
+                cv::rotate(bgr8, rotated, cv::ROTATE_180);
+                return rotated;
+            case ScreenOrientation::LANDSCAPE:
+            default:
+                return bgr8;
+        }
+    }
+
     cv::Mat ImageProcessor::renderFilteredPreviewBgrFromBayer16(
         const cv::Mat& bayerU16,
         const RawCameraMetadata& cameraMetadata,

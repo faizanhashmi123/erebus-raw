@@ -37,8 +37,8 @@ public class FirstTimeActivity extends Activity {
     };
 
     private static String[] SUPPORTED_PHONE_LIST = {
-            "OnePlus 9R / Snapdragon RAW devices",
-            "Any Android device with RAW_SENSOR sensor capability"
+            "Android devices with Camera2 RAW_SENSOR capability",
+            "Standard & Quick Share video on Camera2 devices"
     };
 
     @Override

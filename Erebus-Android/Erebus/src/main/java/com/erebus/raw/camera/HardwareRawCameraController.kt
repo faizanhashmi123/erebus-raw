@@ -1032,6 +1032,15 @@ class HardwareRawCameraController(
         if (ranges.isEmpty()) return Range(targetFps, targetFps)
         val exact = ranges.firstOrNull { it.first == targetFps && it.second == targetFps }
         if (exact != null) return Range(exact.first, exact.second)
+        if (com.erebus.raw.logging.CaptureTrace.warmupFixesEnabled) {
+            // Prefer the range containing targetFps with the HIGHEST lower bound (closest to fixed fps),
+            // then smallest upper bound so auto-exposure does not dip into slow 15-30 ranges.
+            val tightest = ranges
+                .filter { it.second >= targetFps && it.first <= targetFps }
+                .sortedWith(compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second })
+                .firstOrNull()
+            if (tightest != null) return Range(tightest.first, tightest.second)
+        }
         val cappedMatch = ranges
             .filter { it.second >= targetFps && it.first <= targetFps }
             .sortedWith(compareBy<Pair<Int, Int>>({ it.second - targetFps }, { it.second - it.first }))

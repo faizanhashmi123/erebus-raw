@@ -1580,7 +1580,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_CapturePhotoW
 
         if (jpegFd >= 0) {
             const bool applyFilter = (useLut == JNI_TRUE && lutPtr && lutSize >= 2);
-            cv::Mat bgr = motioncam::ImageProcessor::renderFilteredBgrFromBayer16(
+            cv::Mat bgr = motioncam::ImageProcessor::renderReadyToShareJpegBgr16(
                     bayerMat,
                     desc->metadata,
                     frame->metadata,
@@ -2333,8 +2333,16 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_ProcessBurstS
                         bgr8 = unrotBgr;
                         break;
                 }
+                // Merged/HDR JPEG is already tone-mapped: apply light colour + optional LUT + sharpen only.
+                motioncam::ImageProcessor::finishMergedJpegBgr8(
+                        bgr8,
+                        merged.refMetadata.iso,
+                        cfg.applyLut ? cfg.lutSize : 0,
+                        cfg.applyLut ? cfg.lutRgbData : nullptr,
+                        cfg.applyLut ? cfg.domainMin3 : nullptr,
+                        cfg.applyLut ? cfg.domainMax3 : nullptr);
             } else if (!merged.outBayerU16.empty()) {
-                bgr8 = motioncam::ImageProcessor::renderFilteredBgrFromBayer16(
+                bgr8 = motioncam::ImageProcessor::renderReadyToShareJpegBgr16(
                         merged.outBayerU16,
                         snap->cameraMetadata,
                         merged.refMetadata,
