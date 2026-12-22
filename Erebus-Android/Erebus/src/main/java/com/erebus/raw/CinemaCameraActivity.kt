@@ -1671,11 +1671,15 @@ class CinemaCameraActivity : AppCompatActivity(),
                 soundFx.playTick(chipAspectBtn)
                 val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
                 if (!uiState.appleHdrEnabled) {
-                    if (!encCap.trueHdr10SurfaceSupported) {
-                        val msg = if (encCap.hevc10BitSupported) {
-                            "8-bit encoder detected — using SDR for accurate color"
-                        } else {
-                            "HDR HEVC unsupported on this device"
+                    if (!isTrueHlg10SupportedForActiveCamera(encCap = encCap)) {
+                        val msg = when {
+                            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ->
+                                "Real HLG10 requires Android 13+ — using SDR"
+                            currentCameraCapability()?.supportsHlg10Profile != true ->
+                                "Camera does not advertise HLG10 — using SDR"
+                            encCap.hevc10BitSupported ->
+                                "8-bit encoder detected — using SDR for accurate color"
+                            else -> "HDR HEVC unsupported on this device"
                         }
                         showBanner(msg)
                     } else {
@@ -1998,7 +2002,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     .apply()
             }
 
-            val canTrueHdr = gate.logVideoEncoder?.trueHdr10SurfaceSupported == true
+            val canTrueHdr = isTrueHlg10SupportedForActiveCamera(camCap = camCap, encCap = gate.logVideoEncoder)
             uiState = uiState.copy(
                 cameraId = chosenCamId,
                 rawFormatName = selFmt,
@@ -2023,6 +2027,20 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun currentCameraCapability(): CameraDeviceCapability? =
         capabilityReport?.cameras?.firstOrNull { it.cameraId == uiState.cameraId }
+
+    /**
+     * True only when the active camera advertises API 33+ DynamicRangeProfiles.HLG10 AND the
+     * device has a non-legacy Codec2 HEVC Main10 encoder. Never label SDR-sourced HLG as HDR.
+     * TODO(hlg10-stream): Wire real OutputConfiguration.setDynamicRangeProfile(HLG10) once
+     * testable on a real HLG10 phone.
+     */
+    private fun isTrueHlg10SupportedForActiveCamera(
+        camCap: CameraDeviceCapability? = currentCameraCapability(),
+        encCap: com.erebus.raw.capability.LogEncoderCapability? = capabilityReport?.featureGate?.logVideoEncoder
+    ): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            camCap?.supportsHlg10Profile == true &&
+            encCap?.trueHdr10SurfaceSupported == true
 
     private fun selectOesConfigFor(
         mode: CaptureMode = uiState.captureMode,
@@ -4491,9 +4509,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
         if (mode == CaptureMode.APPLE) {
             val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
-            if (uiState.appleHdrEnabled && !encCap.hevc10BitSupported) {
+            if (uiState.appleHdrEnabled && !isTrueHlg10SupportedForActiveCamera(encCap = encCap)) {
                 uiState = uiState.copy(appleHdrEnabled = false)
-                showBanner("10-bit HEVC Main10 unavailable; falling back to SDR")
+                persistMonitoringPrefs()
             }
             if (abs(uiState.fps - 24.0) > 0.05 && abs(uiState.fps - 30.0) > 0.05) {
                 uiState = applyFps(30.0, syncSession = false)
@@ -6128,12 +6146,13 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
 
         val encCap = capabilityReport?.featureGate?.logVideoEncoder ?: LogVideoEncoderProbe.probe()
+        val trueHlg10 = isTrueHlg10SupportedForActiveCamera(encCap = encCap)
         var useHdr = uiState.appleHdrEnabled && !forceSdrFallback
-        if (useHdr && !encCap.hevc10BitSupported) {
+        if (useHdr && !trueHlg10) {
             useHdr = false
             uiState = uiState.copy(appleHdrEnabled = false)
             persistMonitoringPrefs()
-            showBanner("HDR not supported, recording SDR")
+            showBanner("HLG10 unavailable on this device, recording SDR")
         }
         if (!useHdr && !encCap.h264Supported) {
             showBanner("H.264 encoder unavailable on this device")
@@ -6279,7 +6298,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
 
-        val (stem, videoFilename, jsonFilename) = LogVideoNamer.buildAppleFilenames(clipPrefix, useHdr)
+        val (stem, videoFilename, jsonFilename) = LogVideoNamer.buildAppleFilenames(clipPrefix, useHdr && trueHlg10)
         currentClipName = stem
         logVideoRecorder = recorder
         logVideoPendingFile = localPendingFile
@@ -8228,8 +8247,13 @@ class CinemaCameraActivity : AppCompatActivity(),
         val isAppleChipMode = uiState.captureMode == CaptureMode.APPLE
         chipResolutionText.text = uiState.formatResolutionChipLabel()
         chipFpsText.text = uiState.formatFpsChipLabel()
+        chipAspectBtn.visibility = if (isAppleChipMode && !isTrueHlg10SupportedForActiveCamera()) {
+            View.GONE
+        } else {
+            View.VISIBLE
+        }
         chipAspectText.text = if (isAppleChipMode) {
-            if (uiState.appleHdrEnabled) "HDR" else "SDR"
+            if (uiState.appleHdrEnabled && isTrueHlg10SupportedForActiveCamera()) "HDR" else "SDR"
         } else {
             uiState.formatAspectChipLabel()
         }

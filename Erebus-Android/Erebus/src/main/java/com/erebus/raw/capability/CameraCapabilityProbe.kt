@@ -91,7 +91,8 @@ object CameraCapabilityProbe {
         val aeCompStep: Float = 0f,
         val maxAeRegions: Int = 0,
         val maxAfRegions: Int = 0,
-        val flashAvailable: Boolean = false
+        val flashAvailable: Boolean = false,
+        val supportsHlg10Profile: Boolean = false
     )
 
     fun evaluateCameraSnapshot(snapshot: RawCameraSnapshot): CameraDeviceCapability {
@@ -216,7 +217,8 @@ object CameraCapabilityProbe {
             aeCompStep = snapshot.aeCompStep,
             maxAeRegions = snapshot.maxAeRegions,
             maxAfRegions = snapshot.maxAfRegions,
-            flashAvailable = snapshot.flashAvailable
+            flashAvailable = snapshot.flashAvailable,
+            supportsHlg10Profile = snapshot.supportsHlg10Profile
         )
     }
 
@@ -729,7 +731,16 @@ object CameraCapabilityProbe {
             aeCompStep = aeCompStepFloat,
             maxAeRegions = maxAeRegions,
             maxAfRegions = maxAfRegions,
-            flashAvailable = flashAvailable
+            flashAvailable = flashAvailable,
+            supportsHlg10Profile = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching {
+                    chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+                        ?.supportedProfiles
+                        ?.contains(android.hardware.camera2.params.DynamicRangeProfiles.HLG10) == true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
         )
     }
 

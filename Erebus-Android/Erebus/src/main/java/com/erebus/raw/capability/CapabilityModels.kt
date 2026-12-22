@@ -119,7 +119,8 @@ data class CameraDeviceCapability(
     val aeCompStep: Float = 0f,
     val maxAeRegions: Int = 0,
     val maxAfRegions: Int = 0,
-    val flashAvailable: Boolean = false
+    val flashAvailable: Boolean = false,
+    val supportsHlg10Profile: Boolean = false
 ) {
     fun supportsRawAtFps(fps: Double): Boolean = rawMaxFps <= 0.0 || rawMaxFps + 0.5 >= fps
 

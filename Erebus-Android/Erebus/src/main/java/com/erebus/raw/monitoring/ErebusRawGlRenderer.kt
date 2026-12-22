@@ -934,6 +934,10 @@ void main() {
         float skinMask = 0.0;
         vec3 srgbWb = clamp(srgb * uOesWbDelta, 0.0, 1.0);
         if (isHlg) {
+            // TODO(hlg10-stream): Currently unreachable unless a device truly advertises API 33+
+            // DynamicRangeProfiles.HLG10 + non-OMX Codec2 HEVC Main10. Once real HLG10 camera
+            // capture is wired via OutputConfiguration.setDynamicRangeProfile(HLG10), skip the
+            // Rec.709 -> Rec.2020 -> hlgOetfChannel() conversion below to avoid double-encoding.
             vec3 skinSrgb = appleSkinToneRefine(srgbWb, skinMask);
             vec3 linSkin = vec3(decodeRec709(skinSrgb.r), decodeRec709(skinSrgb.g), decodeRec709(skinSrgb.b));
             vec3 lin2020 = max(REC709_TO_REC2020 * max(linSkin, vec3(0.0)), vec3(0.0));

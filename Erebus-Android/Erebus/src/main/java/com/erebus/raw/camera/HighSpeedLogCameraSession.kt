@@ -625,6 +625,14 @@ class HighSpeedLogCameraSession(
                             runCatching { setPhysicalCameraId(physicalCameraId) }
                                 .onFailure { ErebusLogger.w(TAG, "setPhysicalCameraId($physicalCameraId) unsupported: ${it.message}") }
                         }
+                        // TODO(hlg10-stream): Real camera-to-encoder HLG10 capture is intentionally
+                        // NOT enabled yet (cannot be verified on OnePlus 9R, which exposes no HLG10
+                        // dynamic range profile). When enabling on an API 33+ HLG10 device:
+                        //   1. Call setDynamicRangeProfile(DynamicRangeProfiles.HLG10) here when
+                        //      Apple HDR is active and cachedCaps confirms HLG10 support.
+                        //   2. Bypass decodeRec709 -> REC709_TO_REC2020 -> hlgOetfChannel() in
+                        //      ErebusRawGlRenderer.OES_FRAGMENT_SHADER so the HLG buffer is not
+                        //      double-encoded.
                     }
                     val cfg = SessionConfiguration(
                         SessionConfiguration.SESSION_REGULAR,
@@ -706,15 +714,20 @@ class HighSpeedLogCameraSession(
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters.coerceAtLeast(0f))
         }
+        // Strictly follow the user's stabilization setting and NEVER turn on both OIS and EIS
+        // simultaneously (some Camera2 HALs conflict/wobble when both are enabled).
+        val useEis = oisEnabled && (caps?.hasEis == true)
+        val useOis = oisEnabled && !useEis
         builder.set(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-            if (oisEnabled) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+            if (useOis) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
             else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
         )
         if (caps?.hasEis == true) {
             builder.set(
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                if (useEis) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             )
         }
         // Dial back OEM video oversharpening halos (e.g. Lap var 17k+) while keeping natural ISP detail.
@@ -860,12 +873,21 @@ class HighSpeedLogCameraSession(
                     builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                     builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDiopters.coerceAtLeast(0f))
                 }
+                val caps = cachedCaps
+                val useEis = oisEnabled && (caps?.hasEis == true)
+                val useOis = oisEnabled && !useEis
                 builder.set(
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                    if (oisEnabled) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    if (useOis) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
                     else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
                 )
-                val caps = cachedCaps
+                if (caps?.hasEis == true) {
+                    builder.set(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        if (useEis) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                        else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                    )
+                }
                 val tapActive = tapMeteringRect != null && SystemClock.elapsedRealtime() < tapFocusUntilMs
                 if (tapActive) {
                     val rect = tapMeteringRect!!

@@ -100,6 +100,10 @@ object LogVideoNamer {
         return Triple(fullStem, "$fullStem.mp4", "$fullStem.json")
     }
 
+    /**
+     * Use [hdrHlg] = true ONLY when the camera stream is genuinely HLG10 (API 33+
+     * DynamicRangeProfiles.HLG10 + non-legacy Codec2 HEVC Main10 encoder).
+     */
     fun buildAppleFilenames(clipPrefix: String, hdrHlg: Boolean): Triple<String, String, String> {
         val fullStem = if (hdrHlg) "${clipPrefix}_APPLE_HLG10" else "${clipPrefix}_APPLE_SDR"
         return Triple(fullStem, "$fullStem.mp4", "$fullStem.json")
