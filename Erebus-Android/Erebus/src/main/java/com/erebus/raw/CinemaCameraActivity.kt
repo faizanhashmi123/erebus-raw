@@ -255,6 +255,9 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun isActivityStoppedOrDead(): Boolean = isDestroyed || isFinishing
 
+    private fun clipsDirOrFallback(): File =
+        (getExternalFilesDir("clips") ?: File(filesDir, "clips")).apply { mkdirs() }
+
     private fun runInBackground(task: () -> Unit) {
         if (isActivityStoppedOrDead() || backgroundExecutor.isShutdown) return
         runCatching {
@@ -5663,7 +5666,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             "rec_storage" -> safeLaunch(safFolderPickerLauncher, safTreeUri, "Storage folder")
             "rec_benchmark" -> {
                 runInBackground {
-                    val dir = getExternalFilesDir("clips") ?: filesDir
+                    val dir = clipsDirOrFallback()
                     val speed = PreRecordChecker.benchmarkWriteSpeedMbPerSec(dir)
                     postToMainIfAlive {
                         showBanner(String.format(Locale.US, "Storage write speed: %.1f MB/s", speed))
@@ -5773,7 +5776,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
 
-        val clipsDir = getExternalFilesDir("clips") ?: File(filesDir, "clips")
+        val clipsDir = clipsDirOrFallback()
         if (!clipsDir.exists()) clipsDir.mkdirs()
 
         val check = PreRecordChecker.runLiveCheck(
@@ -5934,7 +5937,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
 
-        val clipsDir = getExternalFilesDir("clips") ?: filesDir
+        val clipsDir = clipsDirOrFallback()
         clipsDir.mkdirs()
 
         val effectiveRot = currentEffectiveRotationDeg()
@@ -6247,7 +6250,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
 
-        val clipsDir = getExternalFilesDir("clips") ?: filesDir
+        val clipsDir = clipsDirOrFallback()
         clipsDir.mkdirs()
 
         val effectiveRot = currentEffectiveRotationDeg()
@@ -6542,7 +6545,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             return
         }
 
-        val clipsDir = getExternalFilesDir("clips") ?: File(filesDir, "clips")
+        val clipsDir = clipsDirOrFallback()
         if (!clipsDir.exists()) clipsDir.mkdirs()
 
         val maxEncW = if (reqBitDepth >= 10 || reqCodec == LogVideoCodec.HEVC_MAIN10 || reqCodec == LogVideoCodec.HEVC_8) {
@@ -7575,7 +7578,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     ErebusLogger.e(TAG, "Clip has 0 encoded frames; discarding instead of publishing to Gallery")
                     runCatching { pendingLocal?.delete() }
                     runCatching { pendingSaf?.delete() }
-                    runCatching { File(getExternalFilesDir("clips") ?: filesDir, jsonName ?: "_none_").delete() }
+                    runCatching { File(clipsDirOrFallback(), jsonName ?: "_none_").delete() }
                     mainHandler.post {
                         if (!isActivityStoppedOrDead()) {
                             showBanner("Nothing was recorded (no video frames). Try again.")
@@ -7785,7 +7788,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun refreshTelemetrySnapshot(runDiskBenchmark: Boolean) {
-        val clipsDir = getExternalFilesDir("clips") ?: filesDir
+        val clipsDir = clipsDirOrFallback()
         val widthSnapshot = uiState.width
         val heightSnapshot = uiState.height
         val bppSnapshot = uiState.bitsPerPixel
@@ -8264,7 +8267,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         runInBackground {
             var loadedThumb: Bitmap? = null
             // 1. Check latest LOG MP4 in clips directory
-            val clipsDir = getExternalFilesDir("clips") ?: File(filesDir, "clips")
+            val clipsDir = clipsDirOrFallback()
             val latestMp4 = clipsDir.listFiles { f -> f.isFile && f.name.endsWith(".mp4") && !f.name.contains("_PENDING") }
                 ?.maxByOrNull { it.lastModified() }
             val latestVideoMs = runCatching {
