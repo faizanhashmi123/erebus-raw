@@ -291,6 +291,8 @@ class CinemaCameraActivity : AppCompatActivity(),
     private var safTreeUri: Uri? = null
 
     private var recordStartWallMs = 0L
+    private var lastStallEncCount: Long = -1L
+    private var lastStallAdvanceMs: Long = 0L
     private var currentClipName: String? = null
     private var activeContainerFd: Int = -1
     private var activeAudioFd: Int = -1
@@ -2201,6 +2203,7 @@ class CinemaCameraActivity : AppCompatActivity(),
             },
             onFatalCameraError = { reason ->
                 postToMainIfAlive {
+                    if (uiState.isRecording) stopRecordingSession("Camera error: $reason")
                     dismissBlurredHoldOverlay()
                     uiState = uiState.copy(
                         cameraStarting = false,
@@ -2356,6 +2359,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                                 onFailed = { reason ->
                                     ErebusLogger.w(TAG, "HighSpeedLogCameraSession failed (open=$openCamId phys=$physicalChildId): $reason")
                                     postToMainIfAlive {
+                                        if (uiState.isRecording) stopRecordingSession("Camera error: $reason")
                                         if (probeGen != cameraProbeGeneration.get()) return@postToMainIfAlive
                                         val fallbackMainId = capabilityReport?.featureGate?.selectedCameraId
                                         when {
@@ -7614,9 +7618,18 @@ class CinemaCameraActivity : AppCompatActivity(),
             uiState.activeRecordingMode == CaptureMode.APPLE
         ) {
             val encFrames = logVideoRecorder?.encodedFrameCount() ?: uiState.recordedFrames
-            if (encFrames <= 0L && uiState.isRecording && (System.currentTimeMillis() - recordStartWallMs) > 3000L) {
+            val nowMs = System.currentTimeMillis()
+            if (encFrames <= 0L && uiState.isRecording && (nowMs - recordStartWallMs) > 3000L) {
                 ErebusLogger.e(TAG, "No video frames reached the encoder after 3 s (mode=${uiState.activeRecordingMode}); stopping")
                 stopRecordingSession(reason = "No frames reached the encoder")
+                return
+            }
+            if (lastStallEncCount < 0L || encFrames > lastStallEncCount || encFrames < lastStallEncCount) {
+                lastStallEncCount = encFrames
+                lastStallAdvanceMs = nowMs
+            } else if (uiState.isRecording && encFrames > 0L && (nowMs - lastStallAdvanceMs) >= 2500L) {
+                ErebusLogger.e(TAG, "Recording stalled at $encFrames frames for >=2500ms (mode=${uiState.activeRecordingMode}); stopping safely")
+                stopRecordingSession(reason = "Camera stopped delivering frames – clip saved")
                 return
             }
             val droppedLog = logVideoRecorder?.droppedFrameCount() ?: 0
