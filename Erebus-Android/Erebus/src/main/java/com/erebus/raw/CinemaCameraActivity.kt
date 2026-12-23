@@ -792,8 +792,14 @@ class CinemaCameraActivity : AppCompatActivity(),
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
+    private var isSecureCameraMode: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isSecureCameraMode = intent?.action == MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
+        if (isSecureCameraMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+        }
         com.erebus.raw.logging.StartupTrace.mark("activity.onCreate.start")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_cinema_camera)
@@ -8272,6 +8278,7 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun refreshLastClipThumbnail() {
+        if (isSecureCameraMode) return
         runInBackground {
             var loadedThumb: Bitmap? = null
             // 1. Check latest LOG MP4 in clips directory
