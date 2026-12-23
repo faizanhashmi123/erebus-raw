@@ -5718,7 +5718,6 @@ class CinemaCameraActivity : AppCompatActivity(),
             "mon_clean" -> uiState = uiState.copy(cleanFeedEnabled = !uiState.cleanFeedEnabled, menuOpen = false, homeSheetKind = HomeSheetKind.NONE)
             "aud_enable" -> {
                 if (!uiState.recordAudio && !hasRecordAudioPermission()) {
-                    pendingRecordAfterAudioPerm = null
                     audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 } else {
                     uiState = uiState.copy(recordAudio = !uiState.recordAudio)
