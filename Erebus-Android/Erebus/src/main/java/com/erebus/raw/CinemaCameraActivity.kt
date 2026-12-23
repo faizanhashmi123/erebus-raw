@@ -7755,7 +7755,17 @@ class CinemaCameraActivity : AppCompatActivity(),
             }
         } else {
             val stats = runCatching { nativeCamera?.videoRecordingStats }.getOrNull() ?: return
-            val elapsedSec = (System.currentTimeMillis() - recordStartWallMs) / 1000.0
+            val nowMs = System.currentTimeMillis()
+            val rawWrittenFrames = stats.writtenFrames.toLong()
+            if (lastStallEncCount < 0L || rawWrittenFrames > lastStallEncCount || rawWrittenFrames < lastStallEncCount) {
+                lastStallEncCount = rawWrittenFrames
+                lastStallAdvanceMs = nowMs
+            } else if (uiState.isRecording && rawWrittenFrames > 0L && (nowMs - lastStallAdvanceMs) >= 2500L) {
+                ErebusLogger.e(TAG, "RAW recording stalled at $rawWrittenFrames frames for >=2500ms; stopping safely")
+                stopRecordingSession(reason = "Camera stopped delivering frames – clip saved")
+                return
+            }
+            val elapsedSec = (nowMs - recordStartWallMs) / 1000.0
             val approxFrames = if (stats.writtenFrames > 0) {
                 stats.writtenFrames.toLong()
             } else {
