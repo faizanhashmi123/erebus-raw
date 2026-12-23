@@ -418,7 +418,7 @@ class LogVideoRecorder {
 
     fun encodedFrameCount(): Long = encodedFrames.get()
 
-    fun stop() {
+    fun stop(quickPauseStop: Boolean = false) {
         val wasRunning = running.getAndSet(false)
         // Stop AudioRecord first so blocking read() returns immediately and EOS is queued.
         runCatching { audioRecord?.stop() }
@@ -428,9 +428,12 @@ class LogVideoRecorder {
         synchronized(muxerLock) {
             muxerLock.notifyAll()
         }
-        runCatching { audioCaptureThread?.join(1500L) }
-        runCatching { videoDrainThread?.join(3000L) }
-        runCatching { audioDrainThread?.join(2000L) }
+        val audioInJoinMs = if (quickPauseStop) 700L else 1500L
+        val videoJoinMs = if (quickPauseStop) 1200L else 3000L
+        val audioOutJoinMs = if (quickPauseStop) 800L else 2000L
+        runCatching { audioCaptureThread?.join(audioInJoinMs) }
+        runCatching { videoDrainThread?.join(videoJoinMs) }
+        runCatching { audioDrainThread?.join(audioOutJoinMs) }
         if (wasRunning) {
             com.erebus.raw.logging.CaptureTrace.mark("encoder.drained")
         }

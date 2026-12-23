@@ -868,7 +868,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         unregisterLevelSensor()
         unregisterThermalGuard()
         if (uiState.isRecording) {
-            stopRecordingSession(reason = "Activity paused")
+            stopRecordingSession(reason = "Activity paused", syncForPause = true)
         }
         releaseWarmupResources()
         unregisterBurstGyroSensor()
@@ -7493,7 +7493,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         runCatching { nm.notify(MERGE_NOTIF_ID, builder.build()) }
     }
 
-    private fun stopRecordingSession(reason: String) {
+    private fun stopRecordingSession(reason: String, syncForPause: Boolean = false) {
         if (!uiState.isRecording) return
         val wasLog = uiState.activeRecordingMode == CaptureMode.LOG_VIDEO ||
             uiState.activeRecordingMode == CaptureMode.NORMAL ||
@@ -7507,29 +7507,48 @@ class CinemaCameraActivity : AppCompatActivity(),
             com.erebus.raw.logging.CaptureTrace.mark("sink.detached")
             val recRef = logVideoRecorder
             val encCountBefore = recRef?.encodedFrameCount() ?: uiState.recordedFrames
-            runCatching { recRef?.stop() }
-                .onFailure { ErebusLogger.e(TAG, "Error stopping LOG VIDEO: ${it.message}", it) }
-            val encCount = maxOf(encCountBefore, recRef?.encodedFrameCount() ?: 0L)
-            logVideoRecorder = null
-
             val targetName = logVideoTargetFilename
             val pendingLocal = logVideoPendingFile
             val pendingSaf = logVideoSafDoc
-            if (encCount <= 0L) {
-                // An MP4 with no video frames must never reach the Gallery (shows as a black / wrong clip)
-                ErebusLogger.e(TAG, "Clip has 0 encoded frames; discarding instead of publishing to Gallery")
-                runCatching { pendingLocal?.delete() }
-                runCatching { pendingSaf?.delete() }
-                runCatching { File(getExternalFilesDir("clips") ?: filesDir, logVideoJsonFilename ?: "_none_").delete() }
-                showBanner("Nothing was recorded (no video frames). Try again.")
-            } else if (!targetName.isNullOrBlank()) {
-                if (pendingLocal != null && pendingLocal.exists()) {
-                    val dst = File(pendingLocal.parentFile, targetName)
-                    val renamed = runCatching { pendingLocal.renameTo(dst) }.getOrDefault(false)
-                    val publishSrc = if (renamed && dst.exists()) dst else pendingLocal
-                    // Copy off the main thread into Movies/Erebus so Gallery & Google Photos show it immediately;
-                    // never delete the local copy until MediaStore publish succeeds.
-                    publishExecutor.execute {
+            val jsonName = logVideoJsonFilename
+            val clipNameSnap = currentClipName ?: ""
+
+            logVideoRecorder = null
+            logVideoPendingFile = null
+            logVideoSafDoc = null
+            logVideoSafDir = null
+            logVideoTargetFilename = null
+            logVideoJsonFilename = null
+            logVideoSidecarJson = null
+
+            // Switch UI to idle immediately so the main thread never blocks on codec/muxer drain.
+            uiState = uiState.copy(
+                isRecording = false,
+                activeRecordingMode = null,
+                recordedFrames = encCountBefore,
+                audioLevelNorm = 0f
+            )
+
+            val finalizeLogClip = { quickPause: Boolean ->
+                runCatching { recRef?.stop(quickPauseStop = quickPause) }
+                    .onFailure { ErebusLogger.e(TAG, "Error stopping LOG VIDEO: ${it.message}", it) }
+                val encCount = maxOf(encCountBefore, recRef?.encodedFrameCount() ?: 0L)
+                if (encCount <= 0L) {
+                    // An MP4 with no video frames must never reach the Gallery (shows as a black / wrong clip)
+                    ErebusLogger.e(TAG, "Clip has 0 encoded frames; discarding instead of publishing to Gallery")
+                    runCatching { pendingLocal?.delete() }
+                    runCatching { pendingSaf?.delete() }
+                    runCatching { File(getExternalFilesDir("clips") ?: filesDir, jsonName ?: "_none_").delete() }
+                    mainHandler.post {
+                        if (!isActivityStoppedOrDead()) {
+                            showBanner("Nothing was recorded (no video frames). Try again.")
+                        }
+                    }
+                } else if (!targetName.isNullOrBlank()) {
+                    if (pendingLocal != null && pendingLocal.exists()) {
+                        val dst = File(pendingLocal.parentFile, targetName)
+                        val renamed = runCatching { pendingLocal.renameTo(dst) }.getOrDefault(false)
+                        val publishSrc = if (renamed && dst.exists()) dst else pendingLocal
                         val publishedUri = PhotoMediaStoreHelper.publishVideoFileToMoviesErebus(
                             applicationContext,
                             publishSrc,
@@ -7542,28 +7561,36 @@ class CinemaCameraActivity : AppCompatActivity(),
                         } else {
                             ErebusLogger.w(TAG, "MediaStore MP4 publish failed; kept local file ${publishSrc.absolutePath}")
                         }
+                    } else if (pendingSaf != null) {
+                        runCatching { pendingSaf.renameTo(targetName) }
                     }
-                } else if (pendingSaf != null) {
-                    runCatching { pendingSaf.renameTo(targetName) }
+                }
+                ErebusLogger.i(
+                    TAG,
+                    "REC STOP LOG $clipNameSnap ($reason) encodedFrames=$encCount imuSamples=$imuSamples"
+                )
+            }
+
+            if (syncForPause) {
+                finalizeLogClip(true)
+            } else {
+                recordBtn.isEnabled = false
+                recordBtn.alpha = 0.45f
+                showBanner("Saving…")
+                publishExecutor.execute {
+                    try {
+                        finalizeLogClip(false)
+                    } finally {
+                        mainHandler.post {
+                            if (!isActivityStoppedOrDead()) {
+                                recordBtn.isEnabled = true
+                                recordBtn.alpha = 1.0f
+                                renderState()
+                            }
+                        }
+                    }
                 }
             }
-            logVideoPendingFile = null
-            logVideoSafDoc = null
-            logVideoSafDir = null
-            logVideoTargetFilename = null
-            logVideoJsonFilename = null
-            logVideoSidecarJson = null
-
-            ErebusLogger.i(
-                TAG,
-                "REC STOP LOG ${currentClipName ?: ""} ($reason) encodedFrames=$encCount imuSamples=$imuSamples"
-            )
-            uiState = uiState.copy(
-                isRecording = false,
-                activeRecordingMode = null,
-                recordedFrames = encCount,
-                audioLevelNorm = 0f
-            )
         } else {
             runCatching {
                 nativeCamera?.endStream()
