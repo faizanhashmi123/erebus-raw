@@ -570,30 +570,25 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
-    private var pendingRecordAfterAudioPerm: (() -> Unit)? = null
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        val pending = pendingRecordAfterAudioPerm
-        pendingRecordAfterAudioPerm = null
         if (granted) {
             uiState = uiState.copy(recordAudio = true)
             renderState()
-            pending?.invoke()
+            showBanner("Microphone allowed – tap Record")
         } else {
             uiState = uiState.copy(recordAudio = false)
             renderState()
             showBanner("Microphone permission denied – recording without audio")
-            pending?.invoke()
         }
     }
 
     private fun hasRecordAudioPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun ensureAudioPermissionForRecord(proceed: () -> Unit): Boolean {
+    private fun ensureAudioPermissionForRecord(@Suppress("UNUSED_PARAMETER") proceed: () -> Unit): Boolean {
         if (!uiState.recordAudio || hasRecordAudioPermission()) return true
-        pendingRecordAfterAudioPerm = proceed
         audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         return false
     }
