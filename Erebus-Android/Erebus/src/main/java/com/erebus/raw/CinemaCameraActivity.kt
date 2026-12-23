@@ -580,7 +580,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         } else {
             uiState = uiState.copy(recordAudio = false)
             renderState()
-            showBanner("Microphone permission denied – recording without audio")
+            showBanner("Microphone denied – tap Record to record without sound")
         }
     }
 
@@ -2914,6 +2914,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                         populateFormatStrip(FormatChipKind.RESOLUTION)
                     }
                     addStripPill("$baseMp MP+", uiState.photoResolutionMode == PhotoResolutionMode.MERGE_12MP_PLUS) {
+                        maybeRequestNotificationPermissionOnce()
                         uiState = uiState.copy(photoResolutionMode = PhotoResolutionMode.MERGE_12MP_PLUS)
                         persistMonitoringPrefs()
                         renderState()
@@ -2922,6 +2923,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                     // 48 MP+ hidden from UI for now (keep implementation intact)
                     if (false) {
                         addStripPill("$srMp MP+", uiState.photoResolutionMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
+                            maybeRequestNotificationPermissionOnce()
                             uiState = uiState.copy(photoResolutionMode = PhotoResolutionMode.SUPER_RES_48MP_PLUS)
                             persistMonitoringPrefs()
                             renderState()
@@ -7765,8 +7767,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             if (lastStallEncCount < 0L || rawWrittenFrames > lastStallEncCount || rawWrittenFrames < lastStallEncCount) {
                 lastStallEncCount = rawWrittenFrames
                 lastStallAdvanceMs = nowMs
-            } else if (uiState.isRecording && rawWrittenFrames > 0L && (nowMs - lastStallAdvanceMs) >= 2500L) {
-                ErebusLogger.e(TAG, "RAW recording stalled at $rawWrittenFrames frames for >=2500ms; stopping safely")
+            } else if (uiState.isRecording && rawWrittenFrames > 0L && (nowMs - lastStallAdvanceMs) >= 5000L) {
+                ErebusLogger.e(TAG, "RAW recording stalled at $rawWrittenFrames frames for >=5000ms; stopping safely")
                 stopRecordingSession(reason = "Camera stopped delivering frames – clip saved")
                 return
             }
