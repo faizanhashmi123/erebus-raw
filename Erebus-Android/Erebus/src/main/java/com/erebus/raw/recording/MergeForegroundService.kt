@@ -53,11 +53,9 @@ class MergeForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, MergeForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
+            val intent = Intent(context, MergeForegroundService::class.java)
             runCatching {
-                context.startService(intent)
+                context.stopService(intent)
             }.onFailure {
                 // Service may already be stopped; ignore.
             }
