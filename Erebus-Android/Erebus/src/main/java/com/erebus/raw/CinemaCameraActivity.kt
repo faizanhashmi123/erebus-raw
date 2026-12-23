@@ -7605,6 +7605,9 @@ class CinemaCameraActivity : AppCompatActivity(),
                     TAG,
                     "REC STOP LOG $clipNameSnap ($reason) encodedFrames=$encCount imuSamples=$imuSamples"
                 )
+                com.erebus.raw.logging.CaptureTrace.mark("file.finalized")
+                com.erebus.raw.logging.CaptureTrace.mark("ui.idle")
+                com.erebus.raw.logging.CaptureTrace.end(reason)
             }
 
             if (syncForPause) {
@@ -7639,12 +7642,12 @@ class CinemaCameraActivity : AppCompatActivity(),
                 "REC STOP ${currentClipName ?: ""} ($reason) frames=${uiState.recordedFrames} dropped=${uiState.droppedFrames} fps=${uiState.writtenFps} imuSamples=$imuSamples"
             )
             uiState = uiState.copy(isRecording = false, activeRecordingMode = null, audioLevelNorm = 0f)
+            com.erebus.raw.logging.CaptureTrace.mark("file.finalized")
+            com.erebus.raw.logging.CaptureTrace.mark("ui.idle")
+            com.erebus.raw.logging.CaptureTrace.end(reason)
         }
         rawRecordingLocalFile = null
         rawRecordingSafDoc = null
-        com.erebus.raw.logging.CaptureTrace.mark("file.finalized")
-        com.erebus.raw.logging.CaptureTrace.mark("ui.idle")
-        com.erebus.raw.logging.CaptureTrace.end(reason)
         activeContainerFd = -1
         activeAudioFd = -1
         runCatching {
@@ -8729,7 +8732,7 @@ class CinemaCameraActivity : AppCompatActivity(),
         if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
             !uiState.menuOpen
         ) {
-            if (event?.repeatCount == 0) {
+            if (event?.repeatCount == 0 && recordBtn.isEnabled) {
                 recordBtn.performClick()
             }
             return true
