@@ -7500,7 +7500,8 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
-    private fun updateMergeProgressNotification(label: String, pct: Int, done: Boolean) {
+    private fun updateMergeProgressNotification(label: String, @Suppress("UNUSED_PARAMETER") pct: Int, done: Boolean) {
+        if (!done) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
