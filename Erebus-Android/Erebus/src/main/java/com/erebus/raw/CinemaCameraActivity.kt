@@ -563,6 +563,34 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
     }
 
+    private var pendingRecordAfterAudioPerm: (() -> Unit)? = null
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingRecordAfterAudioPerm
+        pendingRecordAfterAudioPerm = null
+        if (granted) {
+            uiState = uiState.copy(recordAudio = true)
+            renderState()
+            pending?.invoke()
+        } else {
+            uiState = uiState.copy(recordAudio = false)
+            renderState()
+            showBanner("Microphone permission denied – recording without audio")
+            pending?.invoke()
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun ensureAudioPermissionForRecord(proceed: () -> Unit): Boolean {
+        if (!uiState.recordAudio || hasRecordAudioPermission()) return true
+        pendingRecordAfterAudioPerm = proceed
+        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        return false
+    }
+
     private val safFolderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -1871,7 +1899,8 @@ class CinemaCameraActivity : AppCompatActivity(),
             when (uiState.captureMode) {
                 CaptureMode.RAW_VIDEO -> {
                     soundFx.playRecordCue(recordBtn)
-                    if (uiState.isRecording) stopRecordingSession("User stop") else startRecordingSession()
+                    if (uiState.isRecording) stopRecordingSession("User stop")
+                    else if (ensureAudioPermissionForRecord { startRecordingSession() }) startRecordingSession()
                 }
                 CaptureMode.RAW_PHOTO -> {
                     soundFx.playShutterClick(recordBtn)
@@ -1879,15 +1908,18 @@ class CinemaCameraActivity : AppCompatActivity(),
                 }
                 CaptureMode.LOG_VIDEO -> {
                     soundFx.playRecordCue(recordBtn)
-                    if (uiState.isRecording) stopRecordingSession("User stop") else startLogVideoSession()
+                    if (uiState.isRecording) stopRecordingSession("User stop")
+                    else if (ensureAudioPermissionForRecord { startLogVideoSession() }) startLogVideoSession()
                 }
                 CaptureMode.NORMAL -> {
                     soundFx.playRecordCue(recordBtn)
-                    if (uiState.isRecording) stopRecordingSession("User stop") else startNormalVideoSession()
+                    if (uiState.isRecording) stopRecordingSession("User stop")
+                    else if (ensureAudioPermissionForRecord { startNormalVideoSession() }) startNormalVideoSession()
                 }
                 CaptureMode.APPLE -> {
                     soundFx.playRecordCue(recordBtn)
-                    if (uiState.isRecording) stopRecordingSession("User stop") else startAppleVideoSession()
+                    if (uiState.isRecording) stopRecordingSession("User stop")
+                    else if (ensureAudioPermissionForRecord { startAppleVideoSession() }) startAppleVideoSession()
                 }
             }
         }
@@ -5634,7 +5666,14 @@ class CinemaCameraActivity : AppCompatActivity(),
                 persistMonitoringPrefs()
             }
             "mon_clean" -> uiState = uiState.copy(cleanFeedEnabled = !uiState.cleanFeedEnabled, menuOpen = false, homeSheetKind = HomeSheetKind.NONE)
-            "aud_enable" -> uiState = uiState.copy(recordAudio = !uiState.recordAudio)
+            "aud_enable" -> {
+                if (!uiState.recordAudio && !hasRecordAudioPermission()) {
+                    pendingRecordAfterAudioPerm = null
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    uiState = uiState.copy(recordAudio = !uiState.recordAudio)
+                }
+            }
             "aud_input" -> cycleAudioInputDevice()
             "aud_ui_sounds" -> {
                 val next = !uiState.uiSoundsEnabled
@@ -5995,6 +6034,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             else -> "Standard"
         }
 
+        if (uiState.recordAudio && !startResult.audioActive) {
+            showBanner("Microphone unavailable – recording without audio")
+        }
         // Attach GL encoder sink immediately after recorder.start() for fastest first frame.
         glRenderer?.attachEncoderSink(
             EncoderSurfaceSink(
@@ -6299,6 +6341,9 @@ class CinemaCameraActivity : AppCompatActivity(),
         }
 
         val (stem, videoFilename, jsonFilename) = LogVideoNamer.buildAppleFilenames(clipPrefix, useHdr && trueHlg10)
+        if (uiState.recordAudio && !startResult.audioActive) {
+            showBanner("Microphone unavailable – recording without audio")
+        }
         currentClipName = stem
         logVideoRecorder = recorder
         logVideoPendingFile = localPendingFile
@@ -6616,6 +6661,9 @@ class CinemaCameraActivity : AppCompatActivity(),
             0L
         }
 
+        if (uiState.recordAudio && !startResult.audioActive) {
+            showBanner("Microphone unavailable – recording without audio")
+        }
         // Attach GL encoder sink immediately after recorder.start() for fastest first frame.
         glRenderer?.attachEncoderSink(
             EncoderSurfaceSink(

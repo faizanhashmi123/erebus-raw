@@ -79,7 +79,8 @@ class LogVideoRecorder {
         val fallbackReason: String?,
         val claimedColorStandard: String,
         val claimedColorTransfer: String,
-        val startMonoNs: Long
+        val startMonoNs: Long,
+        val audioActive: Boolean = false
     )
 
     private var videoCodec: MediaCodec? = null
@@ -410,7 +411,8 @@ class LogVideoRecorder {
             fallbackReason = fallbackReason,
             claimedColorStandard = claimedStd,
             claimedColorTransfer = claimedXfer,
-            startMonoNs = startMonoNs
+            startMonoNs = startMonoNs,
+            audioActive = expectAudioTrack
         )
     }
 
