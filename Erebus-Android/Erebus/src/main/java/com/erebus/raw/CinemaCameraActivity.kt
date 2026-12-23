@@ -877,6 +877,15 @@ class CinemaCameraActivity : AppCompatActivity(),
         super.onPause()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            appleLutCache.clear()
+            bundledLutCache.clear()
+            ErebusLogger.i(TAG, "onTrimMemory(level=$level): cleared LUT caches")
+        }
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         unregisterLevelSensor()
@@ -7044,14 +7053,30 @@ class CinemaCameraActivity : AppCompatActivity(),
 
     private fun executeMultiFrameSuperResBurst(cam: NativeCamera) {
         val resMode = uiState.photoResolutionMode
-        val scaleFactor = if (resMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memInfo = ActivityManager.MemoryInfo()
+        am?.getMemoryInfo(memInfo)
+        val memTotalMb = memInfo.totalMem / (1024.0 * 1024.0)
+        val memAvailMb = memInfo.availMem / (1024.0 * 1024.0)
+        val safeScaleAtShot = PhotoSuperResMath.computeSafeMaxSuperResScale(memTotalMb, memAvailMb)
+        var scaleFactor = if (resMode == PhotoResolutionMode.SUPER_RES_48MP_PLUS) {
             uiState.photoMergeScale.coerceIn(2, uiState.maxPhotoSuperResScale)
         } else 1
-        val targetFrames = PhotoSuperResMath.effectiveFrameCount(
+        var targetFrames = PhotoSuperResMath.effectiveFrameCount(
             uiState.photoMergeFrames,
             uiState.exposureNs,
             uiState.liveGyroRmsDegPerSec
         )
+        if (memInfo.lowMemory || memAvailMb < 1400.0 || scaleFactor > safeScaleAtShot) {
+            val critical = memInfo.lowMemory || memAvailMb < 900.0
+            scaleFactor = if (critical) 1 else minOf(scaleFactor, safeScaleAtShot.coerceAtLeast(1))
+            targetFrames = minOf(targetFrames, if (critical) 3 else 4)
+            ErebusLogger.w(
+                TAG,
+                "Low memory at shot time (avail=${memAvailMb.toInt()}MB low=${memInfo.lowMemory}): using lighter merge scale=$scaleFactor frames=$targetFrames"
+            )
+            showBanner("Low memory – using lighter merge")
+        }
         val applyFilmFilter = uiState.photoFilterEnabled
         val filterSpec = PhotoFilterCatalog.findById(uiState.selectedPhotoFilterId)
         val screenOrient = currentScreenOrientation()
