@@ -2716,6 +2716,10 @@ class CinemaCameraActivity : AppCompatActivity(),
     }
 
     private fun switchToCameraSensor(targetCamId: String, badgeText: String? = null) {
+        if (uiState.isRecording) {
+            showBanner("Stop recording first")
+            return
+        }
         if (uiState.useFakeCamera) return
         camOpenRequestedMs = android.os.SystemClock.elapsedRealtime()
         val camCap = capabilityReport?.cameras?.firstOrNull { it.cameraId == targetCamId }
@@ -5455,6 +5459,10 @@ class CinemaCameraActivity : AppCompatActivity(),
 
         when (row.id) {
             "cam_source" -> {
+                if (uiState.isRecording) {
+                    showBanner("Stop recording first")
+                    return
+                }
                 val nextFake = !uiState.useFakeCamera
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_FAKE_MODE, nextFake)
@@ -5463,6 +5471,10 @@ class CinemaCameraActivity : AppCompatActivity(),
                 setupTextureAndOpenCamera()
             }
             "cam_id" -> {
+                if (uiState.isRecording) {
+                    showBanner("Stop recording first")
+                    return
+                }
                 val rawPills = uiState.lensPills.filter { it.hasRaw }
                 if (rawPills.size > 1 && !uiState.useFakeCamera) {
                     val idx = rawPills.indexOfFirst { it.cameraId == uiState.cameraId }.let { if (it < 0) 0 else it }
