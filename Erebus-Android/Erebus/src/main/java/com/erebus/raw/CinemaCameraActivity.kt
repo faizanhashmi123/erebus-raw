@@ -247,6 +247,8 @@ class CinemaCameraActivity : AppCompatActivity(),
         Thread(r, "ErebusSuperResMerge").apply { priority = Thread.NORM_PRIORITY }
     }
     private val activeMergeJobs = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var deferredDestroyNativeCleanup: Boolean = false
+    private var notifPermRequested: Boolean = false
     @Volatile private var latestMeteredIso: Int = 100
     @Volatile private var latestMeteredExpNs: Long = 10_000_000L
     @Volatile private var latestMeteredFocusD: Float = 0f
@@ -593,6 +595,20 @@ class CinemaCameraActivity : AppCompatActivity(),
         return false
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Notification progress is best-effort; merges continue regardless. */ }
+
+    private fun maybeRequestNotificationPermissionOnce() {
+        if (notifPermRequested || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            notifPermRequested = true
+            return
+        }
+        notifPermRequested = true
+        runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+    }
+
     private val safFolderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -868,14 +884,19 @@ class CinemaCameraActivity : AppCompatActivity(),
         runCatching { gyroRecorder?.stop() }
         gyroRecorder = null
         teardownCamera()
-        runCatching { hardwareCameraController?.shutdown() }
-        hardwareCameraController = null
-        runCatching { nativeCameraManager?.close() }
-        nativeCameraManager = null
         soundFx.release()
         backgroundExecutor.shutdownNow()
         publishExecutor.shutdown()
-        burstMergeExecutor.shutdown()
+        if (activeMergeJobs.get() > 0) {
+            // Keep nativeCameraManager/hardwareCameraController/burstMergeExecutor alive until active merges finish.
+            deferredDestroyNativeCleanup = true
+        } else {
+            runCatching { hardwareCameraController?.shutdown() }
+            hardwareCameraController = null
+            runCatching { nativeCameraManager?.close() }
+            nativeCameraManager = null
+            burstMergeExecutor.shutdown()
+        }
         super.onDestroy()
     }
 
@@ -7278,7 +7299,11 @@ class CinemaCameraActivity : AppCompatActivity(),
         outFormat: PhotoOutputFormat,
         keepBurstFrames: Boolean
     ) {
+        maybeRequestNotificationPermissionOnce()
         val pendingJobs = activeMergeJobs.incrementAndGet()
+        if (pendingJobs == 1) {
+            com.erebus.raw.recording.MergeForegroundService.startOrUpdate(applicationContext, resLabel, 0)
+        }
         mainHandler.post {
             if (!isActivityStoppedOrDead()) {
                 uiState = uiState.copy(backgroundMergeCount = pendingJobs, backgroundMergePercent = 0)
@@ -7375,6 +7400,7 @@ class CinemaCameraActivity : AppCompatActivity(),
                                     }
                                 }
                                 updateMergeProgressNotification(resLabel, pct, done = false)
+                                com.erebus.raw.recording.MergeForegroundService.startOrUpdate(applicationContext, resLabel, pct)
                             }
                         }
                     )
@@ -7418,6 +7444,17 @@ class CinemaCameraActivity : AppCompatActivity(),
             } finally {
                 NativeCamera.releaseBurstSnapshot(burstHandle)
                 val remaining = activeMergeJobs.decrementAndGet().coerceAtLeast(0)
+                if (remaining == 0) {
+                    com.erebus.raw.recording.MergeForegroundService.stop(applicationContext)
+                    if (deferredDestroyNativeCleanup) {
+                        deferredDestroyNativeCleanup = false
+                        runCatching { hardwareCameraController?.shutdown() }
+                        hardwareCameraController = null
+                        runCatching { nativeCameraManager?.close() }
+                        nativeCameraManager = null
+                        burstMergeExecutor.shutdown()
+                    }
+                }
                 mainHandler.post {
                     if (!isActivityStoppedOrDead()) {
                         uiState = uiState.copy(backgroundMergeCount = remaining, backgroundMergePercent = if (remaining == 0) 0 else uiState.backgroundMergePercent)

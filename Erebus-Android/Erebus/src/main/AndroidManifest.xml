@@ -63,6 +63,11 @@
             android:screenOrientation="fullSensor"
             android:theme="@style/Theme.Erebus" />
 
+        <service
+            android:name=".recording.MergeForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
         <activity
             android:name=".DiagnosticsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
