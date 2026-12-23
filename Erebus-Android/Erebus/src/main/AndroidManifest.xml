@@ -36,7 +36,7 @@
 
     <application
         android:name=".ErebusApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/icon"
         android:roundIcon="@mipmap/icon_round"
         android:label="@string/app_name"
