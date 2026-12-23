@@ -7334,7 +7334,6 @@ class CinemaCameraActivity : AppCompatActivity(),
         outFormat: PhotoOutputFormat,
         keepBurstFrames: Boolean
     ) {
-        maybeRequestNotificationPermissionOnce()
         val pendingJobs = activeMergeJobs.incrementAndGet()
         if (pendingJobs == 1) {
             com.erebus.raw.recording.MergeForegroundService.startOrUpdate(applicationContext, resLabel, 0)
