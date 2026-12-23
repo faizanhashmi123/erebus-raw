@@ -33,6 +33,24 @@
 #include "camera/CameraSession.h"
 #include "JavaUtils.h"
 
+#ifndef EREBUS_JNI_TRY
+#define EREBUS_JNI_TRY try {
+#define EREBUS_JNI_CATCH_RET(name, retVal) \
+    } catch (const std::exception& e) { \
+        LOGE(name " threw std::exception: %s", e.what()); \
+        return (retVal); \
+    } catch (...) { \
+        LOGE(name " threw unknown exception"); \
+        return (retVal); \
+    }
+#define EREBUS_JNI_CATCH_VOID(name) \
+    } catch (const std::exception& e) { \
+        LOGE(name " threw std::exception: %s", e.what()); \
+    } catch (...) { \
+        LOGE(name " threw unknown exception"); \
+    }
+#endif
+
 using namespace motioncam;
 
 static const int TYPE_RAW_PREVIEW = 0;
@@ -977,11 +995,13 @@ void JNICALL Java_com_erebus_raw_camera_NativeCamera_PrepareHdrCapture(
         jint iso,
         jlong exposure)
 {
+    EREBUS_JNI_TRY
     if(!gCameraSession) {
         return;
     }
 
     gCameraSession->prepareHdr(iso, exposure);
+    EREBUS_JNI_CATCH_VOID("PrepareHdrCapture")
 }
 
 static jboolean startStreamInternal(
@@ -1122,6 +1142,7 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_SetCinemaControlS
         jint cropHeight,
         jboolean burnCrop)
 {
+    EREBUS_JNI_TRY
     motioncam::CinemaControlSnapshot snap;
     snap.manualWb = (manualWb == JNI_TRUE);
     snap.wbKelvin = wbKelvin;
@@ -1154,6 +1175,7 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_SetCinemaControlS
     if(gCameraSession) {
         gCameraSession->setCinemaControlSnapshot(snap);
     }
+    EREBUS_JNI_CATCH_VOID("SetCinemaControlSnapshot")
 }
 
 static std::atomic<float> gColorChroma{1.0f};
@@ -1849,6 +1871,7 @@ JNIEXPORT jlong JNICALL Java_com_erebus_raw_camera_NativeCamera_CaptureBurstSnap
         jint timeoutMs,
         jobject progressListener)
 {
+    EREBUS_JNI_TRY
     std::shared_ptr<motioncam::RawImageConsumer> consumer = activeImageConsumer();
     std::shared_ptr<motioncam::CameraDescription> desc = activeCameraDescription();
     if (!consumer || !desc) return 0L;
@@ -1913,6 +1936,7 @@ JNIEXPORT jlong JNICALL Java_com_erebus_raw_camera_NativeCamera_CaptureBurstSnap
         gBurstSnapshots[handle] = snap;
     }
     return handle;
+    EREBUS_JNI_CATCH_RET("CaptureBurstSnapshot", 0L)
 }
 
 extern "C"
@@ -2469,6 +2493,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_AcquireLatest
         jlongArray outLongs_,
         jboolean onlyIfNew)
 {
+    EREBUS_JNI_TRY
     if (!dstDirectBuffer || !outInts_ || !outFloats_ || !outLongs_) {
         return JNI_FALSE;
     }
@@ -2530,6 +2555,7 @@ JNIEXPORT jboolean JNICALL Java_com_erebus_raw_camera_NativeCamera_AcquireLatest
     env->SetFloatArrayRegion(outFloats_, 0, 17, floats);
     env->SetLongArrayRegion(outLongs_, 0, 3, longs);
     return copied;
+    EREBUS_JNI_CATCH_RET("AcquireLatestRawFrame", JNI_FALSE)
 }
 
 extern "C"
@@ -2640,6 +2666,7 @@ JNIEXPORT jobject JNICALL Java_com_erebus_raw_camera_NativeCamera_PrepareReusabl
         jobject listener,
         jbooleanArray joutReused)
 {
+    EREBUS_JNI_TRY
     if (gFakeCameraDriver) {
         gFakeCameraDriver->stop();
         gFakeCameraDriver = nullptr;
@@ -2792,6 +2819,7 @@ JNIEXPORT jobject JNICALL Java_com_erebus_raw_camera_NativeCamera_PrepareReusabl
         env->SetBooleanArrayRegion(joutReused, 0, 1, &flag);
     }
     return env->NewLocalRef(gReusableSurfaceRef);
+    EREBUS_JNI_CATCH_RET("PrepareReusableRawPipeline", nullptr)
 }
 
 extern "C"
@@ -2827,6 +2855,7 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_PushJavaCaptureMe
         jint faceCount,
         jfloatArray jfaceRectsNorm)
 {
+    EREBUS_JNI_TRY
     std::shared_ptr<RawImageConsumer> consumer;
     {
         std::lock_guard<std::mutex> lock(gDirectConsumerLock);
@@ -2904,6 +2933,7 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCamera_PushJavaCaptureMe
             std::chrono::system_clock::now().time_since_epoch()).count();
 
     consumer->queueRawMetadata(std::move(md));
+    EREBUS_JNI_CATCH_VOID("PushJavaCaptureMetadata")
 }
 
 //
@@ -2924,6 +2954,7 @@ JNIEXPORT void JNICALL Java_com_erebus_raw_camera_NativeCameraManager_DestroyCam
 extern "C"
 JNIEXPORT jobjectArray JNICALL
 Java_com_erebus_raw_camera_NativeCameraManager_GetSupportedCameras(JNIEnv *env, jobject thiz) {
+    EREBUS_JNI_TRY
     if(!gCaptureSessionManager) {
         return nullptr;
     }
@@ -2979,11 +3010,13 @@ Java_com_erebus_raw_camera_NativeCameraManager_GetSupportedCameras(JNIEnv *env, 
     }
 
     return result;
+    EREBUS_JNI_CATCH_RET("GetSupportedCameras", nullptr)
 }
 
 extern "C"
 JNIEXPORT jobject JNICALL
 Java_com_erebus_raw_camera_NativeCameraManager_GetMetadata(JNIEnv *env, jobject thiz, jstring jcameraId) {
+    EREBUS_JNI_TRY
     if(!gCaptureSessionManager) {
         LOGW("Session manager null. Failed to get metadata");
         return nullptr;
@@ -3042,6 +3075,7 @@ Java_com_erebus_raw_camera_NativeCameraManager_GetMetadata(JNIEnv *env, jobject 
                     !cameraDesc->oisModes.empty());
 
     return obj;
+    EREBUS_JNI_CATCH_RET("GetMetadata", nullptr)
 }
 
 extern "C"
